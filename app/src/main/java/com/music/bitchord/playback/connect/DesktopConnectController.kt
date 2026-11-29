@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import com.music.bitchord.data.connect.ConnectApiError
+import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectHostInfo
 import com.music.bitchord.data.connect.ConnectPairLink
 import com.music.bitchord.data.connect.ConnectPairRequest
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -39,7 +41,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -156,12 +165,12 @@ object DesktopConnectController {
     }
 
     /**
-     * Starts live mDNS discovery for `_bitchord-connect._tcp` while the picker dialog is open.
-     * Returns a stop function to release the NSD listener and Wi-Fi multicast lock.
+     * Starts on-demand mDNS + UDP broadcast discovery for BitChord PCs while the picker dialog or
+     * Connect settings screen is open. Returns a stop function to release listeners and locks.
      */
     fun discover(): () -> Unit {
         val app = appContext ?: return {}
-        val nsd = app.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return {}
+        val nsd = app.getSystemService(Context.NSD_SERVICE) as? NsdManager
         val wifi = app.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val multicastLock = runCatching {
             wifi?.createMulticastLock("bitchord-connect-mdns")?.apply {
@@ -171,17 +180,18 @@ object DesktopConnectController {
         }.getOrNull()
 
         val resolveQueue = Channel<NsdServiceInfo>(Channel.UNLIMITED)
-        val resolverJob = scope.launch {
-            for (info in resolveQueue) {
-                val resolved = resolveServiceCompat(nsd, info) ?: continue
-                onServiceResolved(resolved)
+        val resolverJob = if (nsd != null) {
+            scope.launch {
+                for (info in resolveQueue) {
+                    val resolved = resolveServiceCompat(nsd, info) ?: continue
+                    onServiceResolved(resolved)
+                }
             }
-        }
+        } else null
 
         val listener = object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.w(TAG, "mDNS start discovery failed: $errorCode")
-                _state.update { it.copy(discovering = false) }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -192,9 +202,7 @@ object DesktopConnectController {
                 _state.update { it.copy(discovering = true) }
             }
 
-            override fun onDiscoveryStopped(serviceType: String) {
-                _state.update { it.copy(discovering = false) }
-            }
+            override fun onDiscoveryStopped(serviceType: String) {}
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (serviceInfo.serviceType.contains(ConnectProtocol.MDNS_SERVICE_TYPE)) {
@@ -213,18 +221,74 @@ object DesktopConnectController {
             }
         }
 
-        runCatching {
-            nsd.discoverServices(ConnectProtocol.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        }.onFailure {
-            Log.w(TAG, "Unable to start mDNS discovery", it)
-            _state.update { s -> s.copy(discovering = false) }
+        if (nsd != null) {
+            runCatching {
+                nsd.discoverServices(ConnectProtocol.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            }.onFailure {
+                Log.w(TAG, "Unable to start mDNS discovery", it)
+            }
         }
 
+        // Fast UDP broadcast discovery fallback (works even when mDNS/NSD is blocked by router/firewall).
+        val udpSocket = runCatching {
+            DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 1_500
+            }
+        }.getOrNull()
+        val udpJob = scope.launch {
+            _state.update { it.copy(discovering = true) }
+            val myId = getOrCreateClientId()
+            val myName = deviceDisplayName()
+            val probe = ConnectDiscoveryPacket(
+                kind = ConnectProtocol.DISCOVERY_PROBE,
+                deviceId = myId,
+                deviceName = myName,
+                platform = "android",
+                port = AndroidConnectHost.currentPort(),
+            )
+            val probeBytes = json.encodeToString(probe).toByteArray(StandardCharsets.UTF_8)
+            val sock = udpSocket ?: return@launch
+            // Send 2 quick probes spaced 400ms apart for reliability over Wi-Fi.
+            launch {
+                repeat(2) { attempt ->
+                    for (addr in discoverBroadcastAddresses()) {
+                        runCatching {
+                            sock.send(DatagramPacket(probeBytes, probeBytes.size, addr, ConnectProtocol.DISCOVERY_PORT))
+                        }
+                    }
+                    if (attempt == 0) kotlinx.coroutines.delay(400L)
+                }
+            }
+            val buf = ByteArray(2048)
+            while (isActive && !sock.isClosed) {
+                val packet = DatagramPacket(buf, buf.size)
+                val ok = runCatching { sock.receive(packet) }.isSuccess
+                if (!ok) continue
+                val text = String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8)
+                val msg = runCatching { json.decodeFromString<ConnectDiscoveryPacket>(text) }.getOrNull() ?: continue
+                if (msg.deviceId == myId) continue
+                if (!msg.platform.equals("pc", ignoreCase = true)) continue
+                val senderIp = packet.address?.hostAddress ?: continue
+                val port = msg.port.takeIf { it in 1..65535 } ?: continue
+                registerDiscoveredPeer(
+                    id = msg.deviceId,
+                    name = msg.deviceName.ifBlank { senderIp },
+                    host = senderIp,
+                    port = port,
+                    serviceName = "udp-${msg.deviceId}",
+                )
+            }
+        }
+
+        probeSavedDevices()
         publishDevices()
         return {
-            runCatching { nsd.stopServiceDiscovery(listener) }
+            if (nsd != null) runCatching { nsd.stopServiceDiscovery(listener) }
             resolveQueue.close()
-            resolverJob.cancel()
+            resolverJob?.cancel()
+            udpJob.cancel()
+            runCatching { udpSocket?.close() }
             runCatching { if (multicastLock?.isHeld == true) multicastLock.release() }
             _state.update { it.copy(discovering = false) }
         }
@@ -259,6 +323,34 @@ object DesktopConnectController {
     }
 
     /**
+     * Requests 1-tap pairing with a discovered PC (shows an Allow/Decline popup on PC).
+     */
+    fun pairWithPrompt(host: String, port: Int) {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty() || port !in 1..65535) {
+            _state.update { it.copy(error = "Invalid PC host or port.") }
+            return
+        }
+        _state.update { it.copy(pairing = true, error = null) }
+        scope.launch {
+            val result = performPair(cleanHost, port, pin = "", mode = ConnectProtocol.PAIR_MODE_PROMPT)
+            result.onSuccess { saved ->
+                synchronized(lock) {
+                    savedDevices[saved.deviceId] = saved
+                    persistSavedDevicesLocked()
+                }
+                _state.update { it.copy(pairing = false, error = null) }
+                publishDevices()
+                withContext(Dispatchers.Main) {
+                    connect(saved.deviceId)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(pairing = false, error = err.message ?: "Pairing failed") }
+            }
+        }
+    }
+
+    /**
      * Pairs with a PC at [host]:[port] using its 6-digit [pin], saves its bearer token, and
      * immediately connects.
      */
@@ -279,7 +371,7 @@ object DesktopConnectController {
         }
         _state.update { it.copy(pairing = true, error = null) }
         scope.launch {
-            val result = performPair(cleanHost, port, cleanPin)
+            val result = performPair(cleanHost, port, cleanPin, mode = ConnectProtocol.PAIR_MODE_PIN)
             result.onSuccess { saved ->
                 synchronized(lock) {
                     savedDevices[saved.deviceId] = saved
@@ -397,7 +489,12 @@ object DesktopConnectController {
         _volume.value = level.coerceIn(0f, 1f)
     }
 
-    private suspend fun performPair(host: String, port: Int, pin: String): Result<SavedDesktopDevice> = runCatching {
+    private suspend fun performPair(
+        host: String,
+        port: Int,
+        pin: String,
+        mode: String = ConnectProtocol.PAIR_MODE_PIN,
+    ): Result<SavedDesktopDevice> = runCatching {
         val clientId = getOrCreateClientId()
         val clientName = deviceDisplayName()
         val requestBody = ConnectPairRequest(
@@ -405,6 +502,8 @@ object DesktopConnectController {
             clientId = clientId,
             clientName = clientName,
             platform = "android",
+            mode = mode,
+            clientPort = AndroidConnectHost.currentPort(),
         )
         val response = httpClient.post("http://$host:$port/connect/pair") {
             contentType(ContentType.Application.Json)
@@ -430,10 +529,17 @@ object DesktopConnectController {
     }
 
     private suspend fun onServiceResolved(info: NsdServiceInfo) {
-        @Suppress("DEPRECATION")
-        val host = info.host?.hostAddress ?: return
+        val host = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            info.hostAddresses.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }?.hostAddress
+                ?: info.hostAddresses.firstOrNull { !it.isLoopbackAddress }?.hostAddress
+        } else {
+            @Suppress("DEPRECATION")
+            info.host?.hostAddress
+        } ?: return
         val port = info.port.takeIf { it in 1..65535 } ?: return
         val attrs = runCatching { info.attributes }.getOrDefault(emptyMap())
+        val platform = attrs["platform"]?.decodeToString()?.trim().orEmpty()
+        if (platform.isNotEmpty() && !platform.equals("pc", ignoreCase = true)) return
         var id = attrs["id"]?.decodeToString()?.trim().orEmpty()
         var name = attrs["name"]?.decodeToString()?.trim().orEmpty()
 
@@ -444,6 +550,7 @@ object DesktopConnectController {
                 if (res.status.isSuccess()) json.decodeFromString<ConnectHostInfo>(res.bodyAsText()) else null
             }.getOrNull()
             if (hostInfo != null) {
+                if (!hostInfo.platform.equals("pc", ignoreCase = true)) return
                 id = hostInfo.deviceId
                 name = hostInfo.deviceName
             }
@@ -451,13 +558,23 @@ object DesktopConnectController {
         if (id.isEmpty()) id = "$host:$port"
         if (name.isEmpty()) name = info.serviceName
 
+        registerDiscoveredPeer(id = id, name = name, host = host, port = port, serviceName = info.serviceName)
+    }
+
+    private fun registerDiscoveredPeer(
+        id: String,
+        name: String,
+        host: String,
+        port: Int,
+        serviceName: String,
+    ) {
         synchronized(lock) {
             discoveredDevices[id] = DiscoveredDesktop(
                 id = id,
                 name = name,
                 host = host,
                 port = port,
-                serviceName = info.serviceName,
+                serviceName = serviceName,
             )
             // Keep saved host/port fresh when the PC gets a new DHCP IP on the same Wi-Fi.
             savedDevices[id]?.let { existing ->
@@ -470,26 +587,100 @@ object DesktopConnectController {
         publishDevices()
     }
 
-    @Suppress("DEPRECATION")
+    private fun probeSavedDevices() {
+        val snapshot = synchronized(lock) { savedDevices.values.toList() }
+        if (snapshot.isEmpty()) return
+        scope.launch {
+            for (saved in snapshot) {
+                runCatching {
+                    val res = httpClient.get("http://${saved.host}:${saved.port}/connect/info")
+                    if (res.status.isSuccess()) {
+                        val info = json.decodeFromString<ConnectHostInfo>(res.bodyAsText())
+                        if (info.platform.equals("pc", ignoreCase = true)) {
+                            registerDiscoveredPeer(
+                                id = info.deviceId,
+                                name = info.deviceName.ifBlank { saved.name },
+                                host = saved.host,
+                                port = saved.port,
+                                serviceName = "saved-${info.deviceId}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun discoverBroadcastAddresses(): List<InetAddress> = runCatching {
+        val result = linkedSetOf<InetAddress>()
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            for (ifa in iface.interfaceAddresses) {
+                val bcast = ifa.broadcast
+                if (bcast is Inet4Address && !bcast.isLoopbackAddress) {
+                    result += bcast
+                }
+            }
+        }
+        result += InetAddress.getByName("255.255.255.255")
+        result.toList()
+    }.getOrDefault(listOf(InetAddress.getByName("255.255.255.255")))
+
     private suspend fun resolveServiceCompat(nsd: NsdManager, info: NsdServiceInfo): NsdServiceInfo? =
         withTimeoutOrNull(4_000L) {
-            suspendCancellableCoroutine { cont ->
-                try {
-                    nsd.resolveService(
-                        info,
-                        object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                                if (cont.isActive) cont.resume(null)
-                            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                suspendCancellableCoroutine { cont ->
+                    val executor = Executors.newSingleThreadExecutor()
+                    val callback = object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
 
-                            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                                if (cont.isActive) cont.resume(serviceInfo)
-                            }
-                        },
-                    )
-                } catch (e: Exception) {
-                    Log.w(TAG, "resolveService failed", e)
-                    if (cont.isActive) cont.resume(null)
+                        override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
+                            runCatching { nsd.unregisterServiceInfoCallback(this) }
+                            if (cont.isActive) cont.resume(serviceInfo)
+                        }
+
+                        override fun onServiceLost() {}
+
+                        override fun onServiceInfoCallbackUnregistered() {
+                            executor.shutdown()
+                        }
+                    }
+                    try {
+                        nsd.registerServiceInfoCallback(info, executor, callback)
+                        cont.invokeOnCancellation {
+                            runCatching { nsd.unregisterServiceInfoCallback(callback) }
+                            executor.shutdown()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "registerServiceInfoCallback failed", e)
+                        executor.shutdown()
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            } else {
+                suspendCancellableCoroutine { cont ->
+                    try {
+                        @Suppress("DEPRECATION")
+                        nsd.resolveService(
+                            info,
+                            object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                                    if (cont.isActive) cont.resume(null)
+                                }
+
+                                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                                    if (cont.isActive) cont.resume(serviceInfo)
+                                }
+                            },
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "resolveService failed", e)
+                        if (cont.isActive) cont.resume(null)
+                    }
                 }
             }
         }

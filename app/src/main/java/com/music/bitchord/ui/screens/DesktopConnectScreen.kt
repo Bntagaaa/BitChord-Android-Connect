@@ -241,10 +241,9 @@ fun DesktopConnectScreen(
                                         )
                                     }
                                 }
-                                else -> ConnectActionPill("Pair") {
+                                else -> ConnectActionPill("Connect") {
                                     DesktopConnectController.clearError()
-                                    pairingDeviceId = device.id
-                                    pinDraft = ""
+                                    DesktopConnectController.pairWithPrompt(device.host, device.port)
                                 }
                             }
                         },

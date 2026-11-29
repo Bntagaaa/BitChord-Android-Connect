@@ -216,24 +216,55 @@ class DesktopConnectPlayback(
 
     private fun disconnectInternal(resumeHere: Boolean, notifyController: Boolean) {
         val prevSession = session
-        if (resumeHere && prevSession != null) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    sendRaw(prevSession, ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE))
-                    prevSession.close(CloseReason(CloseReason.Codes.NORMAL, "handoff_to_phone"))
-                }
-            }
-        } else if (prevSession != null) {
-            scope.launch(Dispatchers.IO) {
-                runCatching { prevSession.close(CloseReason(CloseReason.Codes.NORMAL, "disconnect")) }
-            }
-        }
+        val prevJob = connectionJob
         session = null
-        connectionJob?.cancel()
         connectionJob = null
         upcomingDebounceJob?.cancel()
         upcomingDebounceJob = null
         activeDevice = null
+
+        val wasActive = active
+        val lastTrackId = remoteState?.track?.videoId
+        val wasPlaying = wantsPlay || isPlaying
+        val handoffPosition = positionMs
+
+        if (resumeHere && prevSession != null) {
+            // Flush ACTION_PAUSE over the WebSocket BEFORE cancelling connectionJob or starting local playback
+            // so the PC reliably stops before the phone resumes.
+            active = false
+            remoteState = null
+            remoteQueue = ConnectQueueState()
+            loading = false
+            wantsPlay = false
+            expectedVideoId = null
+            scope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(500L) {
+                    runCatching {
+                        sendRaw(prevSession, ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE))
+                        prevSession.close(CloseReason(CloseReason.Codes.NORMAL, "handoff_to_phone"))
+                    }
+                }
+                prevJob?.cancel()
+                if (wasActive) {
+                    main.post {
+                        resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere = true, wasPlaying = wasPlaying)
+                        if (notifyController) DesktopConnectController.onDisconnected()
+                    }
+                }
+            }
+            return
+        }
+
+        if (prevSession != null) {
+            scope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(300L) {
+                    runCatching { prevSession.close(CloseReason(CloseReason.Codes.NORMAL, "disconnect")) }
+                }
+                prevJob?.cancel()
+            }
+        } else {
+            prevJob?.cancel()
+        }
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
             teardownLocal(resumeHere)
@@ -257,6 +288,15 @@ class DesktopConnectPlayback(
         loading = false
         wantsPlay = false
         expectedVideoId = null
+        resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere, wasPlaying)
+    }
+
+    private fun resumeLocalAfterHandoff(
+        lastTrackId: String?,
+        handoffPosition: Long,
+        resumeHere: Boolean,
+        wasPlaying: Boolean,
+    ) {
         localPlayer()?.let { player ->
             val idx = lastTrackId?.let { findIndex(player, it) }
             if (idx != null) player.seekTo(idx, handoffPosition) else player.seekTo(handoffPosition)

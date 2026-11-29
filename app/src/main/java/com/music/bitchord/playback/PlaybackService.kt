@@ -82,6 +82,7 @@ import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
 import com.music.bitchord.playback.cast.Speakers
+import com.music.bitchord.playback.connect.AndroidConnectHost
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.playback.connect.DesktopConnectPlayback
 import com.music.bitchord.playback.cast.CastStream
@@ -2047,6 +2048,7 @@ class PlaybackService : MediaLibraryService() {
         CastController.attach(castPlayback)
         DesktopConnectController.ensureStarted(this)
         DesktopConnectController.attach(desktopConnectPlayback)
+        AndroidConnectHost.start(this) { player }
     }
 
     /**
@@ -7053,6 +7055,7 @@ class PlaybackService : MediaLibraryService() {
      * play right up to the moment it is released.
      */
     private fun publishWidgetState(playing: Boolean? = null) {
+        AndroidConnectHost.onPlaybackChanged()
         val exoPlayer = player
         val song = exoPlayer?.currentMediaItem?.toSong()
         if (song == null) {
@@ -8691,6 +8694,7 @@ class PlaybackService : MediaLibraryService() {
         CastController.detach(castPlayback)
         castPlayback.release()
         DesktopConnectController.detach(desktopConnectPlayback)
+        AndroidConnectHost.stop()
         desktopConnectPlayback.release()
         closeAudioEffectSession()
         bluetoothTracker.stop()

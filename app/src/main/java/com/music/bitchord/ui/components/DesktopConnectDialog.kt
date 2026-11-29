@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.connect.ConnectProtocol
+import com.music.bitchord.playback.connect.AndroidConnectHost
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.ui.haptics.Haptic
 import com.music.bitchord.ui.haptics.rememberHaptics
@@ -122,8 +124,8 @@ fun DesktopConnectDialog(
                                 picked = true
                                 DesktopConnectController.connect(device.id)
                             } else {
-                                pairingDevice = device
-                                pinDraft = ""
+                                picked = true
+                                DesktopConnectController.pairWithPrompt(device.host, device.port)
                             }
                         },
                         onForget = if (device.paired && !device.connected) {
@@ -237,7 +239,7 @@ private fun DesktopDeviceRow(
                 device.connected -> "Playing on PC"
                 device.paired && device.online -> "${device.host} · Paired"
                 device.paired -> "${device.host}:${device.port} · Saved"
-                else -> "${device.host} · Tap to pair with PIN"
+                else -> "${device.host} · Tap to connect"
             }
             Text(
                 text = subtitle,
@@ -471,3 +473,26 @@ private fun darkPopupFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
     cursorColor = Color.White,
 )
+
+@Composable
+fun AndroidConnectPairApprovalDialog() {
+    val pending by AndroidConnectHost.pendingPairRequest.collectAsStateWithLifecycle()
+    val req = pending ?: return
+    AlertDialog(
+        onDismissRequest = { AndroidConnectHost.respondToPairRequest(req.requestId, allow = false) },
+        title = { Text("Connect request") },
+        text = {
+            Text("${req.clientName} (${req.remoteAddress}) wants to connect to BitChord on this phone.")
+        },
+        confirmButton = {
+            Button(onClick = { AndroidConnectHost.respondToPairRequest(req.requestId, allow = true) }) {
+                Text("Allow")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { AndroidConnectHost.respondToPairRequest(req.requestId, allow = false) }) {
+                Text("Decline")
+            }
+        },
+    )
+}
