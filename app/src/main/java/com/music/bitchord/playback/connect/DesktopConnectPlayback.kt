@@ -9,11 +9,14 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.connect.ConnectClientFrame
+import com.music.bitchord.data.connect.ConnectFailureReason
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
 import com.music.bitchord.data.connect.ConnectServerFrame
 import com.music.bitchord.data.connect.ConnectTrack
+import com.music.bitchord.data.connect.CrossControlConnectionState
+import com.music.bitchord.data.connect.CrossControlLog
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.playback.cast.CastSink
@@ -103,6 +106,9 @@ class DesktopConnectPlayback(
     private var remoteState: ConnectPlaybackState? = null
     private var remoteQueue: ConnectQueueState = ConnectQueueState()
     private var lastAppliedSeq: Long = -1L
+    private var currentSessionId: String? = null
+    private var currentSessionEpoch: Long = 0L
+    @Volatile private var lastServerActivityNanos: Long = 0L
     private var clockOffsetMs: Long = 0L
 
     private val intent = RemotePlayIntent()
@@ -137,7 +143,7 @@ class DesktopConnectPlayback(
         }
 
     override val durationMs: Long
-        get() = remoteState?.durationMs?.takeIf { it > 0L } ?: C.TIME_UNSET
+        get() = remoteState?.effectiveDurationMs()?.takeIf { it > 0L } ?: C.TIME_UNSET
 
     override val deviceVolume: Int
         get() = ((remoteState?.volume ?: DesktopConnectController.volume.value).coerceIn(0f, 1f) * 100f).roundToInt()
@@ -146,11 +152,14 @@ class DesktopConnectPlayback(
 
     fun canAutoAttach(): Boolean = !active && activeDevice == null && localPlayer()?.playWhenReady == false
 
-    fun connectTo(device: SavedDesktopDevice) {
+    fun connectTo(device: SavedDesktopDevice, isReconnect: Boolean = false) {
         disconnectInternal(resumeHere = false, notifyController = false)
         activeDevice = device
         val connectionGeneration = routeGeneration
         lastAppliedSeq = -1L
+        currentSessionId = null
+        currentSessionEpoch = 0L
+        lastServerActivityNanos = SystemClock.elapsedRealtimeNanos()
         clockOffsetMs = 0L
         remoteState = null
         remoteQueue = ConnectQueueState()
@@ -159,7 +168,12 @@ class DesktopConnectPlayback(
         connectionJob = scope.launch(Dispatchers.IO) {
             var disconnectError: String? = null
             var unauthorizedId: String? = null
+            var failureReason = ConnectFailureReason.NONE
+            var wasConnected = false
             try {
+                if (!isReconnect) {
+                    DesktopConnectController.onConnectionState(device.deviceId, CrossControlConnectionState.AUTHENTICATING)
+                }
                 wsClient.webSocket(
                     urlString = "ws://${device.host}:${device.port}/connect/ws",
                     request = {
@@ -172,25 +186,55 @@ class DesktopConnectPlayback(
                     },
                 ) {
                     session = this
+                    lastServerActivityNanos = SystemClock.elapsedRealtimeNanos()
+                    DesktopConnectController.onConnectionState(device.deviceId, CrossControlConnectionState.SYNCHRONIZING)
                     val pingJob = launch {
                         while (isActive) {
-                            sendFrame(ConnectClientFrame.ping(System.currentTimeMillis()))
                             delay(PING_INTERVAL_MS)
+                            val elapsedNs = SystemClock.elapsedRealtimeNanos() - lastServerActivityNanos
+                            if (elapsedNs > PONG_TIMEOUT_NS) {
+                                CrossControlLog.record(
+                                    CrossControlLog.CAT_CONNECTION,
+                                    "Heartbeat timeout (${elapsedNs / 1_000_000_000L}s) for ${device.name}",
+                                    sessionId = currentSessionId,
+                                )
+                                runCatching {
+                                    close(CloseReason(CloseReason.Codes.GOING_AWAY, "heartbeat_timeout"))
+                                }
+                                break
+                            }
+                            sendFrame(
+                                ConnectClientFrame.ping(System.currentTimeMillis()).copy(
+                                    sessionId = currentSessionId,
+                                    sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
+                                ),
+                            )
                         }
                     }
                     try {
                         for (frame in incoming) {
                             if (frame !is Frame.Text) continue
+                            lastServerActivityNanos = SystemClock.elapsedRealtimeNanos()
                             val serverFrame = runCatching {
                                 json.decodeFromString<ConnectServerFrame>(frame.readText())
                             }.getOrNull() ?: continue
                             if (connectionGeneration != routeGeneration && serverFrame.type != ConnectProtocol.FRAME_PAUSED) continue
-                            handleServerFrame(device, serverFrame)
+                            if (serverFrame.type == ConnectProtocol.FRAME_WELCOME) {
+                                wasConnected = true
+                            }
+                            handleServerFrame(device, serverFrame, isReconnect = isReconnect)
                         }
                         val reason = closeReason.await()
                         if (reason?.code == CloseReason.Codes.VIOLATED_POLICY.code) {
                             unauthorizedId = device.deviceId
+                            failureReason = ConnectFailureReason.AUTH_FAILED
                             disconnectError = "Device was unpaired on PC. Pair again with the PIN."
+                        } else if (reason?.message == "heartbeat_timeout") {
+                            failureReason = ConnectFailureReason.TIMEOUT
+                            disconnectError = failureReason.userMessage(device.name)
+                        } else if (reason?.code != CloseReason.Codes.NORMAL.code) {
+                            failureReason = ConnectFailureReason.APP_CLOSED
+                            disconnectError = failureReason.userMessage(device.name)
                         }
                     } finally {
                         pingJob.cancel()
@@ -201,19 +245,40 @@ class DesktopConnectPlayback(
                 return@launch
             } catch (e: Exception) {
                 Log.w(TAG, "Connect WebSocket failed for ${device.host}:${device.port}", e)
-                disconnectError = "Couldn't reach ${device.name} (${device.host}:${device.port})"
+                failureReason = classifyFailure(e)
+                disconnectError = failureReason.userMessage(device.name)
             } finally {
                 if (connectionGeneration == routeGeneration) {
+                    currentSessionId = null
+                    currentSessionEpoch = 0L
                     main.post {
                         if (connectionGeneration == routeGeneration) {
                             teardownLocal(resumeHere = false)
                             DesktopConnectController.onDisconnected(
                                 errorMessage = disconnectError,
                                 unauthorizedDeviceId = unauthorizedId,
+                                failureReason = failureReason,
+                                canReconnectDeviceId = device.deviceId.takeIf { (wasConnected || isReconnect) && unauthorizedId == null },
                             )
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private fun classifyFailure(e: Exception): ConnectFailureReason = when (e) {
+        is java.net.SocketTimeoutException -> ConnectFailureReason.TIMEOUT
+        is java.net.ConnectException -> ConnectFailureReason.APP_CLOSED
+        is java.net.UnknownHostException -> ConnectFailureReason.DEVICE_OFFLINE
+        is java.net.NoRouteToHostException -> ConnectFailureReason.NETWORK_UNREACHABLE
+        else -> {
+            val msg = e.message?.lowercase().orEmpty()
+            when {
+                "timeout" in msg -> ConnectFailureReason.TIMEOUT
+                "refused" in msg -> ConnectFailureReason.APP_CLOSED
+                "unreachable" in msg -> ConnectFailureReason.NETWORK_UNREACHABLE
+                else -> ConnectFailureReason.UNKNOWN
             }
         }
     }
@@ -454,7 +519,10 @@ class DesktopConnectPlayback(
 
     // ---- Inbound PC state -------------------------------------------------------
 
-    private fun handleServerFrame(device: SavedDesktopDevice, frame: ConnectServerFrame) {
+    private fun handleServerFrame(device: SavedDesktopDevice, frame: ConnectServerFrame, isReconnect: Boolean = false) {
+        if (currentSessionEpoch > 0L && frame.sessionEpoch > 0L && frame.sessionEpoch < currentSessionEpoch) {
+            return
+        }
         when (frame.type) {
             ConnectProtocol.FRAME_PAUSED -> {
                 pauseReceipt?.takeIf { it.first == frame.clientMs }?.second?.complete(Unit)
@@ -470,9 +538,11 @@ class DesktopConnectPlayback(
             ConnectProtocol.FRAME_WELCOME -> {
                 val now = System.currentTimeMillis()
                 if (frame.serverMs > 0L) clockOffsetMs = frame.serverMs - now
+                currentSessionId = frame.sessionId ?: frame.state?.sessionId
+                currentSessionEpoch = maxOf(frame.sessionEpoch, frame.state?.sessionEpoch ?: 0L)
                 main.post {
                     if (activeDevice !== device) return@post
-                    onWelcomeMain(device, frame)
+                    onWelcomeMain(device, frame, isReconnect = isReconnect)
                 }
             }
             ConnectProtocol.FRAME_QUEUE -> {
@@ -493,9 +563,9 @@ class DesktopConnectPlayback(
         }
     }
 
-    private fun onWelcomeMain(device: SavedDesktopDevice, frame: ConnectServerFrame) {
+    private fun onWelcomeMain(device: SavedDesktopDevice, frame: ConnectServerFrame, isReconnect: Boolean = false) {
         val player = localPlayer()
-        val wasPlayingLocal = player != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
+        val wasPlayingLocal = !isReconnect && player != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
             player.currentMediaItem != null
         val localPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val localIdx = player?.currentMediaItemIndex ?: -1
@@ -738,7 +808,8 @@ class DesktopConnectPlayback(
 
     companion object {
         private const val TAG = "BitChordConnect"
-        private const val PING_INTERVAL_MS = 10_000L
+        private const val PING_INTERVAL_MS = 6_000L
+        private const val PONG_TIMEOUT_NS = 18_000_000_000L
         private const val SEEK_GRACE_MS = 1_500L
         private const val LOAD_GRACE_MS = 3_500L
 

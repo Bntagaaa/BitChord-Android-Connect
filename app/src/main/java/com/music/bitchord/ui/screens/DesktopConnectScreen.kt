@@ -41,12 +41,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.connect.ConnectProtocol
+import com.music.bitchord.data.connect.CrossControlConnectionState
+import com.music.bitchord.data.connect.CrossControlLog
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.ui.components.PillTextField
 
@@ -181,10 +185,11 @@ fun DesktopConnectScreen(
                 state.devices.forEachIndexed { index, device ->
                     if (index > 0) RowDivider()
                     val subtitle = when {
-                        device.connecting -> "Connecting…"
+                        device.connectionState.isInProgress -> device.connectionState.statusLabel()
+                        device.connectionState == CrossControlConnectionState.FAILED -> "Connection failed · ${device.host}"
                         device.connected -> "Connected · ${device.host}"
                         device.paired && device.online -> "${device.host} · Paired"
-                        device.paired -> "${device.host}:${device.port} · Saved"
+                        device.paired -> "${device.host}:${device.port} · Disconnected"
                         else -> "${device.host} · Tap to pair with PIN"
                     }
                     SettingsRow(
@@ -193,6 +198,8 @@ fun DesktopConnectScreen(
                         subtitle = subtitle,
                         onClick = if (device.connected) {
                             null
+                        } else if (device.connectionState.isInProgress) {
+                            { DesktopConnectController.cancelConnect() }
                         } else {
                             {
                                 DesktopConnectController.clearError()
@@ -206,10 +213,16 @@ fun DesktopConnectScreen(
                         },
                         trailing = {
                             when {
-                                device.connecting -> CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                )
+                                device.connectionState.isInProgress -> Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    ConnectActionPill("Cancel") {
+                                        DesktopConnectController.cancelConnect()
+                                    }
+                                }
                                 device.connected -> Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = null,
@@ -217,7 +230,9 @@ fun DesktopConnectScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                                 device.paired -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                    ConnectActionPill("Connect") {
+                                    ConnectActionPill(
+                                        if (device.connectionState == CrossControlConnectionState.FAILED) "Retry" else "Connect",
+                                    ) {
                                         DesktopConnectController.clearError()
                                         DesktopConnectController.connect(device.id)
                                     }
@@ -327,6 +342,25 @@ fun DesktopConnectScreen(
                     },
                 )
             }
+        }
+        Spacer(Modifier.height(14.dp))
+        val clipboard = LocalClipboardManager.current
+        TextButton(
+            onClick = {
+                val report = buildString {
+                    appendLine("=== BitChord Android Cross Control Diagnostics ===")
+                    appendLine("Protocol version: ${ConnectProtocol.VERSION}")
+                    appendLine("Connection state: ${state.connectionState.name}")
+                    appendLine("Last failure: ${state.failureReason.name}")
+                    appendLine("Remembered PCs: ${state.devices.count { it.paired }}")
+                    appendLine("--- Recent Events ---")
+                    CrossControlLog.recentEvents(25).forEach { appendLine(it) }
+                }
+                clipboard.setText(AnnotatedString(report))
+            },
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            Text("Copy Network Diagnostics")
         }
         Spacer(Modifier.height(24.dp))
     }
