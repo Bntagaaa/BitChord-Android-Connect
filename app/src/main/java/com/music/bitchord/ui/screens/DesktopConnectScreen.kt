@@ -28,6 +28,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,6 +63,7 @@ internal fun DesktopConnectSettingsRow(onClick: () -> Unit) {
     val context = LocalContext.current
     LaunchedEffect(Unit) { DesktopConnectController.ensureStarted(context) }
     val state by DesktopConnectController.state.collectAsStateWithLifecycle()
+    val autoReconnect by DesktopConnectController.autoReconnect.collectAsStateWithLifecycle()
 
     SettingsRow(
         icon = Icons.Rounded.Computer,
@@ -89,6 +91,7 @@ fun DesktopConnectScreen(
     LaunchedEffect(Unit) { DesktopConnectController.ensureStarted(context) }
 
     val state by DesktopConnectController.state.collectAsStateWithLifecycle()
+    val autoReconnect by DesktopConnectController.autoReconnect.collectAsStateWithLifecycle()
     var pairingDeviceId by remember { mutableStateOf<String?>(null) }
     var pinDraft by rememberSaveable { mutableStateOf("") }
     var manualHost by rememberSaveable { mutableStateOf("") }
@@ -342,6 +345,22 @@ fun DesktopConnectScreen(
                     },
                 )
             }
+        }
+        SettingsGroup(
+            header = "Session behavior",
+        ) {
+            SettingsRow(
+                icon = Icons.Rounded.PowerSettingsNew,
+                title = "Auto-reconnect on disconnect",
+                subtitle = "Automatically retry if an active Cross Control session drops unexpectedly",
+                onClick = { DesktopConnectController.setAutoReconnect(!autoReconnect) },
+                trailing = {
+                    Switch(
+                        checked = autoReconnect,
+                        onCheckedChange = DesktopConnectController::setAutoReconnect,
+                    )
+                },
+            )
         }
         Spacer(Modifier.height(14.dp))
         val clipboard = LocalClipboardManager.current

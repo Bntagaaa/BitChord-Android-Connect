@@ -77,6 +77,7 @@ object DesktopConnectController {
     private const val PREFS_NAME = "bitchord_desktop_connect"
     private const val KEY_CLIENT_ID = "client_id"
     private const val KEY_SAVED_DEVICES = "saved_devices_v1"
+    private const val KEY_AUTO_RECONNECT = "auto_reconnect"
 
     private const val MAX_RECONNECT_ATTEMPTS = 5
     private val RECONNECT_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)
@@ -151,6 +152,28 @@ object DesktopConnectController {
     private val _volume = MutableStateFlow(1f)
     val volume: StateFlow<Float> = _volume.asStateFlow()
 
+    private val _autoReconnect = MutableStateFlow(true)
+    val autoReconnect: StateFlow<Boolean> = _autoReconnect.asStateFlow()
+
+    fun setAutoReconnect(enabled: Boolean) {
+        _autoReconnect.value = enabled
+        prefs?.edit()?.putBoolean(KEY_AUTO_RECONNECT, enabled)?.apply()
+        if (!enabled) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            if (_state.value.connectionState == CrossControlConnectionState.RECONNECTING) {
+                _state.update {
+                    it.copy(
+                        connectingDeviceId = null,
+                        connectionState = CrossControlConnectionState.DISCONNECTED,
+                        reconnectAttempt = 0,
+                    )
+                }
+                publishDevices()
+            }
+        }
+    }
+
     private val lock = Any()
     private val savedDevices = LinkedHashMap<String, SavedDesktopDevice>()
     private val discoveredDevices = LinkedHashMap<String, DiscoveredDesktop>()
@@ -170,6 +193,7 @@ object DesktopConnectController {
             val app = context.applicationContext
             appContext = app
             prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            _autoReconnect.value = prefs?.getBoolean(KEY_AUTO_RECONNECT, true) ?: true
             loadSavedDevicesLocked()
             started = true
         }
@@ -328,7 +352,11 @@ object DesktopConnectController {
     /** Connects to an already-paired PC using its saved bearer token. */
     fun connect(deviceId: String, isReconnect: Boolean = false, reconnectAttempt: Int = 0) {
         val currentState = _state.value
-        if (!isReconnect && currentState.connectionState.isInProgress && currentState.targetDeviceId == deviceId) {
+        if (!isReconnect && (
+                (currentState.connected && currentState.connectedDeviceId == deviceId) ||
+                    (currentState.connectionState.isInProgress && currentState.targetDeviceId == deviceId)
+                )
+        ) {
             return
         }
         val saved = synchronized(lock) {
@@ -621,6 +649,7 @@ object DesktopConnectController {
         val current = _state.value
         val nextAttempt = current.reconnectAttempt + 1
         val shouldReconnect = !manualDisconnect &&
+            _autoReconnect.value &&
             unauthorizedDeviceId == null &&
             canReconnectDeviceId != null &&
             nextAttempt <= MAX_RECONNECT_ATTEMPTS
