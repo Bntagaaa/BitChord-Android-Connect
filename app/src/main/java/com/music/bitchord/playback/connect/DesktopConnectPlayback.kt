@@ -773,7 +773,11 @@ class DesktopConnectPlayback(
         return try {
             com.music.bitchord.data.connect.confirmHandoff(
                 pauseAndFlush = {
-                    val pause = ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE).copy(clientMs = generation)
+                    val pause = ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE).copy(
+                        clientMs = generation,
+                        sessionId = currentSessionId,
+                        sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
+                    )
                     sendMutex.withLock {
                         socket.send(Frame.Text(json.encodeToString(pause)))
                         socket.flush()
