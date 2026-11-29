@@ -713,6 +713,12 @@ class DesktopConnectPlayback(
             else -> ConnectProtocol.REPEAT_OFF
         }
 
+        internal fun fromWireRepeat(repeatMode: String): Int = when (repeatMode.uppercase()) {
+            ConnectProtocol.REPEAT_ONE -> Player.REPEAT_MODE_ONE
+            ConnectProtocol.REPEAT_ALL -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+
         internal fun isLocalOnlySong(song: Song): Boolean =
             (song.localUri != null || song.localPath != null) &&
                 (song.videoId.startsWith("local:") || song.videoId.startsWith("content://") || song.videoId.startsWith("file://"))
