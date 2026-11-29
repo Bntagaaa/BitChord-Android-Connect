@@ -4007,7 +4007,7 @@ private fun BitChordApp(
                         AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
                         AppRoute.Sources -> stringResource(R.string.sources)
                         AppRoute.ListenTogether -> stringResource(R.string.listen_together)
-                        AppRoute.DesktopConnect -> "Connect (LAN Remote)"
+                        AppRoute.DesktopConnect -> "Cross Control Settings"
                         AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)
                         AppRoute.DriveBackup -> stringResource(R.string.drive_backup_title)
                         AppRoute.DriveDevices -> stringResource(R.string.drive_devices_title)

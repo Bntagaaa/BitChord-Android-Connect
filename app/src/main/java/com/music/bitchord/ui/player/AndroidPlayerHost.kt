@@ -256,12 +256,17 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
     override fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) =
         com.music.bitchord.ui.components.CastDialog(hazeState = hazeState, onDismiss = onDismiss)
 
+    override fun selectDesktopPeer(id: String) = DesktopConnectController.connect(id)
+
     override val desktopConnectState: StateFlow<DesktopConnectUi> by lazy {
         DesktopConnectController.ensureStarted(app)
         DesktopConnectController.state
             .map {
                 DesktopConnectUi(
                     supported = true,
+                    peers = it.devices.filter { device -> device.paired }.map { device ->
+                        DesktopPeerUi(device.id, device.name, device.connected)
+                    },
                     connectedName = it.connectedName,
                     connecting = it.connecting || it.pairing,
                 )

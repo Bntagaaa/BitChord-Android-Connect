@@ -510,7 +510,7 @@ fun SettingsScreen(
                         onClick = onListenTogether,
                     )
                 }
-                row("Connect (LAN Remote)", "pc", "desktop", "remote", "lan", "wifi", "tailscale", "pair", "pin", "spotify connect") {
+                row("Cross Control Settings", "pc", "desktop", "remote", "lan", "wifi", "tailscale", "pair", "pin", "spotify connect") {
                     DesktopConnectSettingsRow(onClick = onDesktopConnect)
                 }
             }

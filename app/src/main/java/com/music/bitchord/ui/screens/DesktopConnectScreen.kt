@@ -61,7 +61,7 @@ internal fun DesktopConnectSettingsRow(onClick: () -> Unit) {
 
     SettingsRow(
         icon = Icons.Rounded.Computer,
-        title = "Connect (LAN Remote)",
+        title = "Cross Control Settings",
         subtitle = when {
             state.connectedName != null -> "Playing on ${state.connectedName}"
             state.connecting || state.pairing -> "Connecting…"
@@ -73,7 +73,7 @@ internal fun DesktopConnectSettingsRow(onClick: () -> Unit) {
 }
 
 /**
- * Settings → Connect (LAN Remote): discover BitChord PCs on the local Wi-Fi (mDNS),
+ * Settings → Cross Control Settings: discover BitChord PCs on the local Wi-Fi (mDNS),
  * pair with a 6-digit PIN or manual IP / Tailscale / pairing link, and manage paired PCs.
  */
 @Composable
@@ -109,7 +109,7 @@ fun DesktopConnectScreen(
             .verticalScroll(rememberScrollState())
             .padding(contentPadding),
     ) {
-        SettingsPageTitle("Connect (LAN Remote)")
+        SettingsPageTitle("Cross Control Settings")
 
         state.error?.let { err ->
             SettingsGroup {
@@ -158,20 +158,13 @@ fun DesktopConnectScreen(
                     subtitle = "Pause PC and continue listening here at the current position",
                     onClick = { DesktopConnectController.disconnect(resumeHere = true) },
                 )
-                RowDivider()
-                SettingsRow(
-                    icon = Icons.Rounded.PowerSettingsNew,
-                    title = "Disconnect",
-                    subtitle = "Leave music playing on PC",
-                    onClick = { DesktopConnectController.disconnect(resumeHere = false) },
-                )
             }
             Spacer(Modifier.height(18.dp))
         }
 
         SettingsGroup(
             header = "BitChord PCs on network",
-            footer = "Open BitChord on your computer and go to Settings → Connect (LAN Remote) to view its 6-digit PIN.",
+            footer = "Open BitChord on your computer and go to Settings → Cross Control Settings to view its 6-digit PIN.",
         ) {
             if (state.devices.isEmpty()) {
                 SettingsRow(

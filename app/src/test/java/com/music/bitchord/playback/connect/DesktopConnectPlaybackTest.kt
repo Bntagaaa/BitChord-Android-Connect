@@ -16,6 +16,37 @@ import org.junit.Test
 class DesktopConnectPlaybackTest {
 
     @Test
+    fun queueLoadKeepsPlayIntentWhileReceiverBuffers() {
+        val intent = RemotePlayIntent()
+        intent.wanted = true
+        intent.update(playing = false, buffering = true)
+        assertTrue(intent.wanted)
+        assertTrue(intent.isPlaying(active = true))
+        assertFalse(intent.isPlaying(active = false))
+        intent.update(playing = false, buffering = false)
+        assertFalse(intent.isPlaying(active = true))
+    }
+
+    @Test
+    fun localResumeRequiresFlushedPauseAndClosedSocket() = kotlinx.coroutines.runBlocking {
+        val events = mutableListOf<String>()
+        suspend fun transfer(receipt: Boolean) {
+            val confirmed = com.music.bitchord.data.connect.confirmHandoff(
+                pauseAndFlush = {
+                    events += "pause"
+                    check(receipt)
+                    events += "flushed"
+                },
+                close = { events += "closed" },
+            )
+            if (confirmed) events += "local play"
+        }
+        transfer(false)
+        transfer(true)
+        assertEquals(listOf("pause", "pause", "flushed", "closed", "local play"), events)
+    }
+
+    @Test
     fun trackConversionRoundTripsMetadata() {
         val song = Song(
             videoId = "dQw4w9WgXcQ",

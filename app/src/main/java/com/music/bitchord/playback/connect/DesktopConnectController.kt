@@ -60,6 +60,7 @@ data class SavedDesktopDevice(
     val port: Int = ConnectProtocol.DEFAULT_PORT,
     val token: String,
     val lastConnectedMs: Long = 0L,
+    val pairedClientId: String? = null,
 )
 
 /**
@@ -153,11 +154,22 @@ object DesktopConnectController {
             loadSavedDevicesLocked()
             started = true
         }
+        val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
+        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+        })
+        scope.launch {
+            while (isActive) {
+                if (playback != null && !_state.value.connected) probeSavedDevices()
+                kotlinx.coroutines.delay(4000L)
+            }
+        }
         publishDevices()
     }
 
     fun attach(target: DesktopConnectPlayback) {
         playback = target
+        probeSavedDevices()
     }
 
     fun detach(target: DesktopConnectPlayback) {
@@ -407,6 +419,10 @@ object DesktopConnectController {
     }
 
     fun disconnect(resumeHere: Boolean) {
+        if (resumeHere && playback?.active == true) {
+            playback?.disconnect(true)
+            return
+        }
         playback?.disconnect(resumeHere)
         _state.update {
             it.copy(
@@ -433,6 +449,31 @@ object DesktopConnectController {
                 connectedName = if (it.connectedDeviceId == deviceId) null else it.connectedName,
                 connectingDeviceId = it.connectingDeviceId?.takeUnless { id -> id == deviceId },
             )
+        }
+        publishDevices()
+    }
+
+    // Derive a distinct bearer for the return connection from the original pairing secret.
+    private fun reverseToken(token: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(("BitChord reverse route v1/" + token).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    internal fun reverseClient(token: String): AndroidPairedPeer? = synchronized(lock) {
+        savedDevices.values.firstOrNull { it.pairedClientId == null &&
+            java.security.MessageDigest.isEqual(reverseToken(it.token).toByteArray(), token.toByteArray())
+        }?.let { AndroidPairedPeer(it.deviceId, it.name, "pc", token) }
+    }
+
+    internal fun rememberReturnRoute(clientId: String, id: String, name: String, host: String, port: Int, token: String) {
+        if (id.isBlank() || id.length > 128 || port !in 1..65535) return
+        synchronized(lock) {
+            val existing = savedDevices[id]
+            if (existing != null && existing.pairedClientId != clientId) return
+            val route = SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
+            if (existing?.copy(lastConnectedMs = 0L) == route) return
+            savedDevices[id] = route
+            persistSavedDevicesLocked()
         }
         publishDevices()
     }
@@ -587,15 +628,18 @@ object DesktopConnectController {
         publishDevices()
     }
 
+    private val probing = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun probeSavedDevices() {
         val snapshot = synchronized(lock) { savedDevices.values.toList() }
-        if (snapshot.isEmpty()) return
+        if (snapshot.isEmpty() || !probing.compareAndSet(false, true)) return
         scope.launch {
             for (saved in snapshot) {
                 runCatching {
-                    val res = httpClient.get("http://${saved.host}:${saved.port}/connect/info")
+                    val res = kotlinx.coroutines.withTimeout(3500L) { httpClient.get("http://${saved.host}:${saved.port}/connect/info") }
                     if (res.status.isSuccess()) {
                         val info = json.decodeFromString<ConnectHostInfo>(res.bodyAsText())
+                        if (info.deviceId != saved.deviceId) return@runCatching
                         if (info.platform.equals("pc", ignoreCase = true)) {
                             registerDiscoveredPeer(
                                 id = info.deviceId,
@@ -604,11 +648,16 @@ object DesktopConnectController {
                                 port = saved.port,
                                 serviceName = "saved-${info.deviceId}",
                             )
+                            if (info.isPlaying) withContext(Dispatchers.Main) {
+                                if (playback?.canAutoAttach() == true && !_state.value.connected &&
+                                    !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
+                                ) connect(saved.deviceId)
+                            }
                         }
                     }
                 }
             }
-        }
+        }.invokeOnCompletion { probing.set(false) }
     }
 
     private fun discoverBroadcastAddresses(): List<InetAddress> = runCatching {

@@ -165,6 +165,7 @@ interface PlayerHost {
     fun CastDialog(hazeState: HazeState, onDismiss: () -> Unit) = Unit
 
     /** BitChord PC LAN Connect receiver state. Absent where unsupported. */
+    fun selectDesktopPeer(id: String) = Unit
     val desktopConnectState: StateFlow<DesktopConnectUi> get() = NoDesktopConnect
 
     /** The LAN Connect picker opened from the output drawer's BitChord PC row. */
@@ -247,7 +248,10 @@ data class WatchOutputUi(
 )
 
 /** What the output drawer needs to know about BitChord PC LAN Connect to draw its row. */
+data class DesktopPeerUi(val id: String, val name: String, val selected: Boolean)
+
 data class DesktopConnectUi(
+    val peers: List<DesktopPeerUi> = emptyList(),
     val supported: Boolean = false,
     val connectedName: String? = null,
     val connecting: Boolean = false,

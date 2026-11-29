@@ -9242,6 +9242,10 @@ class PlaybackService : MediaLibraryService() {
         private fun locked(): Boolean = ListenTogether.state.value.controlsLocked
 
         override fun play() {
+            if (cast.active) {
+                cast.play()
+                return
+            }
             // Locked, this plays only here — the party carries on untouched and
             // this device rejoins it wherever it has got to. See
             // [PartySync.onLockedTransport], which owns that catch-up.
@@ -9252,20 +9256,16 @@ class PlaybackService : MediaLibraryService() {
             // itself on the party's instant, and starts it anyway if the party
             // never answers. Outside a party this is an ordinary play().
             if (deferPlayToParty()) return
-            if (cast.active) {
-                cast.play()
-                return
-            }
             super.play()
         }
 
         override fun pause() {
-            if (lockedTransport(false)) return
-            onAutoMixInterruptingIntent()
             if (cast.active) {
                 cast.pause()
                 return
             }
+            if (lockedTransport(false)) return
+            onAutoMixInterruptingIntent()
             super.pause()
         }
 
@@ -9307,13 +9307,13 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
-            if (lockedTransport(playWhenReady)) return
-            if (playWhenReady) onUserIntent() else onAutoMixInterruptingIntent()
-            if (playWhenReady && deferPlayToParty()) return
             if (cast.active) {
                 if (playWhenReady) cast.play() else cast.pause()
                 return
             }
+            if (lockedTransport(playWhenReady)) return
+            if (playWhenReady) onUserIntent() else onAutoMixInterruptingIntent()
+            if (playWhenReady && deferPlayToParty()) return
             super.setPlayWhenReady(playWhenReady)
         }
 

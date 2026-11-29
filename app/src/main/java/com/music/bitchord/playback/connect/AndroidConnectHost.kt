@@ -287,7 +287,10 @@ object AndroidConnectHost {
             }
             routing {
                 get("/connect/info") {
+                    val playback = kotlinx.coroutines.withContext(Dispatchers.Main) { snapshotPlaybackState(System.currentTimeMillis()) }
                     val info = ConnectHostInfo(
+                        isPlaying = playback.isPlaying,
+                        activeTrackTitle = playback.track?.title,
                         protocolVersion = ConnectProtocol.VERSION,
                         deviceId = deviceId,
                         deviceName = deviceName,
@@ -392,10 +395,17 @@ object AndroidConnectHost {
                         ?.substringAfter(' ')
                         ?.trim()
                         .orEmpty()
-                    val client = authenticateToken(bearer)
+                    val pairedClient = authenticateToken(bearer)
+                    val client = pairedClient ?: DesktopConnectController.reverseClient(bearer)
                     if (client == null) {
                         close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "unauthorized"))
                         return@webSocket
+                    }
+                    val receiverId = call.request.headers["X-BitChord-Receiver-Id"]
+                    val receiverPort = call.request.headers["X-BitChord-Receiver-Port"]?.toIntOrNull()
+                    if (pairedClient != null && receiverId != null && receiverPort != null) {
+                        DesktopConnectController.rememberReturnRoute(client.clientId, receiverId, client.clientName,
+                            call.request.origin.remoteHost, receiverPort, bearer)
                     }
                     val sessionId = UUID.randomUUID().toString()
                     val active = ActiveSession(
@@ -485,7 +495,10 @@ object AndroidConnectHost {
                 }
             }
             ConnectProtocol.FRAME_CONTROL -> {
-                main.post { handleControlMain(message) }
+                kotlinx.coroutines.withContext(Dispatchers.Main) { handleControlMain(message) }
+                if (message.action == ConnectProtocol.ACTION_PAUSE && message.clientMs != null) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_PAUSED, clientMs = message.clientMs))
+                }
             }
         }
     }
@@ -499,7 +512,7 @@ object AndroidConnectHost {
                 ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE,
                 ConnectProtocol.ACTION_LOAD_QUEUE,
                 ConnectProtocol.ACTION_JUMP_TO,
-            ) && DesktopConnectController.state.value.connected
+            ) && DesktopConnectController.state.value.run { connected || connecting }
         ) {
             DesktopConnectController.disconnect(resumeHere = false)
         }

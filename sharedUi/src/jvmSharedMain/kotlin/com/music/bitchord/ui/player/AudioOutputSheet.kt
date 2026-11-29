@@ -92,11 +92,7 @@ internal fun AudioOutputSheet(
     modifier: Modifier = Modifier,
 ) {
     val outputs = rememberAudioOutputs()
-    val cast by PlayerPlatform.host.castState.collectAsStateWithLifecycle()
     val desktopConnect by PlayerPlatform.host.desktopConnectState.collectAsStateWithLifecycle()
-    val watch by PlayerPlatform.host.watchOutput.collectAsStateWithLifecycle()
-    // A watch comes and goes; ask again each time the drawer opens.
-    LaunchedEffect(Unit) { PlayerPlatform.host.refreshWatchOutput() }
 
     PlayerDrawer(
         hazeState = hazeState,
@@ -119,25 +115,15 @@ internal fun AudioOutputSheet(
                     onSelect = { PlayerPlatform.host.selectAudioOutput(device.id) },
                 )
             }
-            // One more place to send the music, listed with the others. The
-            // receivers behind it are chosen in a popup of their own — there
-            // can be any number of them, and they come and go while it is open.
-            // The watch, when one with BitChord on it is in reach: picked
-            // directly, since there is only ever the one.
-            if (watch.available || watch.active) {
-                WatchRow(watch = watch, onClick = { PlayerPlatform.host.selectWatchOutput() })
+            desktopConnect.peers.forEach { peer ->
+                DesktopConnectRow(peer.name, peer.selected) {
+                    if (!peer.selected) PlayerPlatform.host.selectDesktopPeer(peer.id)
+                }
             }
             if (desktopConnect.supported) {
-                DesktopConnectRow(connect = desktopConnect, onClick = onOpenDesktopConnect)
+                DesktopConnectRow("Cross Control Settings", false, onOpenDesktopConnect)
             }
-            if (cast.supported) CastRow(cast = cast, onClick = onOpenCast)
         }
-
-        Spacer(Modifier.height(10.dp))
-        VolumeRow(routeKey = outputs)
-
-        Spacer(Modifier.height(6.dp))
-        AudioPipelineRow(onClick = onOpenPipeline)
     }
 }
 
@@ -215,9 +201,8 @@ private fun AudioPipelineRow(onClick: () -> Unit) {
  * point it *is* the output, and the rows above it are the way back.
  */
 @Composable
-private fun DesktopConnectRow(connect: DesktopConnectUi, onClick: () -> Unit) {
+private fun DesktopConnectRow(label: String, connected: Boolean, onClick: () -> Unit) {
     val haptics = rememberHaptics()
-    val connected = connect.connectedName != null
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -250,7 +235,7 @@ private fun DesktopConnectRow(connect: DesktopConnectUi, onClick: () -> Unit) {
         Spacer(Modifier.width(13.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = connect.connectedName ?: "BitChord PC",
+                text = label,
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontWeight = if (connected) FontWeight.SemiBold else FontWeight.Normal,
                 ),
@@ -258,21 +243,9 @@ private fun DesktopConnectRow(connect: DesktopConnectUi, onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = when {
-                    connect.connecting -> "Connecting…"
-                    connected -> "Playing on PC"
-                    else -> "Control PC playback on Wi-Fi"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.55f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
         Icon(
-            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            imageVector = if (connected) Icons.Rounded.Check else Icons.AutoMirrored.Rounded.KeyboardArrowRight,
             contentDescription = null,
             tint = Color.White.copy(alpha = 0.35f),
             modifier = Modifier.size(20.dp),
