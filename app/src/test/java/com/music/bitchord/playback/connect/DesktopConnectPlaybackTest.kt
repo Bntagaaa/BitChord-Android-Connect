@@ -16,6 +16,34 @@ import org.junit.Test
 class DesktopConnectPlaybackTest {
 
     @Test
+    fun incomingHandoffReleasesTheOldControllerBeforeStartingThePhone() {
+        val tracks = listOf(ConnectTrack(videoId = "a", title = "Song A"), ConnectTrack(videoId = "b", title = "Song B"))
+        repeat(20) { cycle ->
+            var remoteActive = true
+            var playing = false
+            var playWhenReady = false
+            val frame = com.music.bitchord.data.connect.ConnectClientFrame.control(
+                ConnectProtocol.ACTION_LOAD_QUEUE, tracks = tracks, index = cycle % 2, positionMs = 45000L, play = true,
+            )
+            applyPhoneQueueHandoff(frame,
+                releaseController = { remoteActive = false; playing = false },
+                replaceQueue = { received, index, position ->
+                    assertFalse(remoteActive)
+                    assertEquals(tracks, received)
+                    assertEquals(cycle % 2, index)
+                    assertEquals(45000L, position)
+                },
+                setPlaying = { requested ->
+                    playWhenReady = requested
+                    playing = requested && !remoteActive
+                },
+            )
+            assertTrue(playWhenReady)
+            assertTrue(playing)
+        }
+    }
+
+    @Test
     fun reopeningOnlyRestoresTheSelectedIdleRoute() {
         val disconnected = com.music.bitchord.data.connect.CrossControlConnectionState.DISCONNECTED
         fun restore(id: String? = "selected", enabled: Boolean = true, busy: Boolean = false, incoming: Boolean = false) =

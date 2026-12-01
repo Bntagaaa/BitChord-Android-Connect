@@ -631,7 +631,6 @@ object AndroidConnectHost {
         if (action in setOf(
                 ConnectProtocol.ACTION_PLAY,
                 ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE,
-                ConnectProtocol.ACTION_LOAD_QUEUE,
                 ConnectProtocol.ACTION_JUMP_TO,
             )
         ) {
@@ -661,15 +660,16 @@ object AndroidConnectHost {
             ConnectProtocol.ACTION_SET_REPEAT -> message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
             ConnectProtocol.ACTION_SET_SHUFFLE -> message.shuffle?.let { player.shuffleModeEnabled = it }
             ConnectProtocol.ACTION_LOAD_QUEUE -> {
-                val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS)
-                if (tracks.isNotEmpty()) {
-                    val idx = (message.index ?: 0).coerceIn(0, tracks.lastIndex)
-                    val items = tracks.map { it.toAndroidSong().toMediaItem() }
-                    player.setMediaItems(items, idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
-                    player.prepare()
-                    message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
-                    if (message.play != false) startPlayback?.invoke() else player.pause()
-                }
+                applyPhoneQueueHandoff(
+                    message,
+                    releaseController = DesktopConnectController::takeLocalOwnership,
+                    replaceQueue = { tracks, index, position ->
+                        player.setMediaItems(tracks.map { it.toAndroidSong().toMediaItem() }, index, position)
+                        player.prepare()
+                        message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
+                    },
+                    setPlaying = { play -> if (play) startPlayback?.invoke() else player.pause() },
+                )
             }
             ConnectProtocol.ACTION_JUMP_TO -> {
                 val vid = message.videoId?.takeIf { it.isNotBlank() } ?: return
@@ -924,4 +924,18 @@ object AndroidConnectHost {
             else -> model
         }.take(60)
     }
+}
+
+/** Called on the player thread so releasing the old route finishes before queue replacement. */
+internal fun applyPhoneQueueHandoff(
+    message: ConnectClientFrame,
+    releaseController: () -> Unit,
+    replaceQueue: (List<ConnectTrack>, Int, Long) -> Unit,
+    setPlaying: (Boolean) -> Unit,
+) {
+    val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS)
+    if (tracks.isEmpty()) return
+    releaseController()
+    replaceQueue(tracks, (message.index ?: 0).coerceIn(tracks.indices), (message.positionMs ?: 0L).coerceAtLeast(0L))
+    setPlaying(message.play != false)
 }
