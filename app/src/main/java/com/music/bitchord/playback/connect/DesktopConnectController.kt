@@ -169,7 +169,13 @@ object DesktopConnectController {
             return
         }
         probeSavedDevices()
+        restoreOutput()
+    }
+
+    private fun restoreOutput(reachableId: String? = null) {
+        val target = playback ?: return
         val id = prefs?.getString(KEY_ROUTE, null) ?: return
+        if (reachableId != null && id != reachableId) return
         val restore = com.music.bitchord.data.connect.canRestoreRemoteOutput(
             id, _autoReconnect.value && !manualDisconnect, _state.value.connectionState,
             locallyBusy = !target.canAutoAttach() || CastController.state.value.casting || WearBridge.watchOutput.value.active,
@@ -542,6 +548,14 @@ object DesktopConnectController {
         pairAndConnect(parsed.host, port, pin)
     }
 
+    internal fun takeLocalOwnership() {
+        if (_state.value.run { connected || connecting } || playback?.active == true) {
+            disconnect(resumeHere = false)
+        } else {
+            rememberOutput(null)
+        }
+    }
+
     fun disconnect(resumeHere: Boolean) {
         manualDisconnect = true
         rememberOutput(null)
@@ -843,6 +857,9 @@ object DesktopConnectController {
         publishDevices()
     }
 
+    // Only the serialized probe modifies this set. A peer coming online after retry exhaustion
+    // gets one recovery attempt, even if the controller window stayed open.
+    private val reachablePeers = mutableSetOf<String>()
     private val probing = java.util.concurrent.atomic.AtomicBoolean()
 
     private fun probeSavedDevices() {
@@ -850,11 +867,11 @@ object DesktopConnectController {
         if (snapshot.isEmpty() || !probing.compareAndSet(false, true)) return
         scope.launch {
             for (saved in snapshot) {
-                runCatching {
+                val online = runCatching {
                     val res = kotlinx.coroutines.withTimeout(3500L) { httpClient.get("http://${saved.host}:${saved.port}/connect/info") }
                     if (res.status.isSuccess()) {
                         val info = json.decodeFromString<ConnectHostInfo>(res.bodyAsText())
-                        if (info.deviceId != saved.deviceId) return@runCatching
+                        if (info.deviceId != saved.deviceId) return@runCatching false
                         if (info.platform.equals("pc", ignoreCase = true)) {
                             registerDiscoveredPeer(
                                 id = info.deviceId,
@@ -864,7 +881,12 @@ object DesktopConnectController {
                                 serviceName = "saved-${info.deviceId}",
                             )
                         }
-                    }
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (!online) reachablePeers.remove(saved.deviceId)
+                else if (reachablePeers.add(saved.deviceId)) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { restoreOutput(saved.deviceId) }
                 }
             }
         }.invokeOnCompletion { probing.set(false) }

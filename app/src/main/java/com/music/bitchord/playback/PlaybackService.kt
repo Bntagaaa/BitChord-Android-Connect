@@ -1225,6 +1225,9 @@ class PlaybackService : MediaLibraryService() {
         // Nothing follows the last track, so there is no transition to
         // pause on — the queue simply runs out and the timer is spent.
         override fun onPlaybackStateChanged(state: Int) {
+            if (AndroidConnectHost.state.value.connectedClientsCount > 0) {
+                com.music.bitchord.data.connect.CrossControlLog.record("Playback", "state=$state playWhenReady=${player?.playWhenReady}")
+            }
             if (state == Player.STATE_IDLE) crossfade?.cancelAutoMixVisual()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.

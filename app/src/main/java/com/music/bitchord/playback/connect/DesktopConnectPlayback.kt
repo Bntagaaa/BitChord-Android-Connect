@@ -529,7 +529,10 @@ class DesktopConnectPlayback(
             return
         }
         when (frame.type) {
-            ConnectProtocol.FRAME_ERROR -> DesktopConnectController.onCommandError()
+            ConnectProtocol.FRAME_ERROR -> {
+                DesktopConnectController.onCommandError()
+                requestSync()
+            }
             ConnectProtocol.FRAME_PAUSED -> {
                 pauseReceipt?.takeIf { it.first == frame.clientMs }?.second?.complete(Unit)
             }

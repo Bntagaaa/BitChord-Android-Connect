@@ -633,9 +633,9 @@ object AndroidConnectHost {
                 ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE,
                 ConnectProtocol.ACTION_LOAD_QUEUE,
                 ConnectProtocol.ACTION_JUMP_TO,
-            ) && DesktopConnectController.state.value.run { connected || connecting }
+            )
         ) {
-            DesktopConnectController.disconnect(resumeHere = false)
+            DesktopConnectController.takeLocalOwnership()
         }
 
         if (action == ConnectProtocol.ACTION_LOAD_QUEUE) CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "Loading queue on phone, play=${message.play != false}")
