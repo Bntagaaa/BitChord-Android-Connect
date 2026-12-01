@@ -172,6 +172,8 @@ object AndroidConnectHost {
     @Volatile private var udpSocket: DatagramSocket? = null
     private var udpJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var starting = false
+    private var listenerGeneration = 0L
     @Volatile private var deviceId: String = ""
     @Volatile private var deviceName: String = "Android Phone"
     @Volatile private var currentPin: String = ""
@@ -198,11 +200,18 @@ object AndroidConnectHost {
             currentPin = loadOrCreatePin()
             loadPairedClients()
         }
-        if (server != null) return
+        if (server != null || starting) return
+        starting = true
+        val generation = ++listenerGeneration
 
         scope.launch {
             runCatching {
                 val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT)
+                synchronized(this@AndroidConnectHost) {
+                    if (generation != listenerGeneration) {
+                        engine.stop(gracePeriodMillis = 0L, timeoutMillis = 250L)
+                        return@launch
+                    }
                 server = engine
                 boundPort = actualPort
                 registerNsd(app, actualPort)
@@ -217,15 +226,27 @@ object AndroidConnectHost {
                         pin = currentPin,
                     )
                 }
+                starting = false
+                }
                 Log.i(TAG, "AndroidConnectHost listening on :$actualPort")
             }.onFailure { err ->
+                synchronized(this@AndroidConnectHost) { if (generation == listenerGeneration) starting = false }
                 Log.w(TAG, "Failed to start AndroidConnectHost", err)
             }
         }
     }
 
     @Synchronized
+    fun checkListener() {
+        val app = appContext ?: return
+        val player = playerProvider ?: return
+        if (server == null && !starting) start(app, startPlayback, player)
+    }
+
+    @Synchronized
     fun stop() {
+        ++listenerGeneration
+        starting = false
         heartbeatJob?.cancel()
         heartbeatJob = null
         stopUdpListener()
@@ -617,6 +638,7 @@ object AndroidConnectHost {
             DesktopConnectController.disconnect(resumeHere = false)
         }
 
+        if (action == ConnectProtocol.ACTION_LOAD_QUEUE) CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "Loading queue on phone, play=${message.play != false}")
         when (action) {
             ConnectProtocol.ACTION_PLAY -> {
                 if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()

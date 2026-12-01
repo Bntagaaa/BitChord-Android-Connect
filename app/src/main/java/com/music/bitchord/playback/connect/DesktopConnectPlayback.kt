@@ -232,7 +232,7 @@ class DesktopConnectPlayback(
                         } else if (reason?.message == "heartbeat_timeout") {
                             failureReason = ConnectFailureReason.TIMEOUT
                             disconnectError = failureReason.userMessage(device.name)
-                        } else if (reason?.code != CloseReason.Codes.NORMAL.code) {
+                        } else if (connectionGeneration == routeGeneration) {
                             failureReason = ConnectFailureReason.APP_CLOSED
                             disconnectError = failureReason.userMessage(device.name)
                         }
@@ -242,7 +242,9 @@ class DesktopConnectPlayback(
                     }
                 }
             } catch (_: CancellationException) {
-                return@launch
+                if (connectionGeneration != routeGeneration) return@launch
+                failureReason = ConnectFailureReason.NETWORK_UNREACHABLE
+                disconnectError = failureReason.userMessage(device.name)
             } catch (e: Exception) {
                 Log.w(TAG, "Connect WebSocket failed for ${device.host}:${device.port}", e)
                 failureReason = classifyFailure(e)
@@ -294,6 +296,7 @@ class DesktopConnectPlayback(
 
     private fun disconnectInternal(resumeHere: Boolean, notifyController: Boolean) {
         val generation = ++routeGeneration
+        val pauseFrame = sessionFrame(ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE)).copy(clientMs = generation)
         val prevSession = session
         val prevJob = connectionJob
         session = null
@@ -311,7 +314,7 @@ class DesktopConnectPlayback(
             // Flush ACTION_PAUSE over the WebSocket BEFORE cancelling connectionJob or starting local playback
             // so the PC reliably stops before the phone resumes.
             scope.launch(Dispatchers.IO) {
-                val confirmed = pauseBeforeReturn(prevSession, generation, "handoff_to_phone")
+                val confirmed = pauseBeforeReturn(prevSession, generation, "handoff_to_phone", pauseFrame)
                 prevJob?.cancel()
                 if (wasActive) {
                     main.post {
@@ -322,10 +325,10 @@ class DesktopConnectPlayback(
                         loading = false
                         wantsPlay = false
                         expectedVideoId = null
+                        CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "Return to phone: pause confirmed=$confirmed")
                         resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere = confirmed, wasPlaying = wasPlaying)
                         DesktopConnectController.onDisconnected(if (confirmed) null else "PC did not confirm pause.")
 
-                        if (notifyController) DesktopConnectController.onDisconnected()
                     }
                 }
             }
@@ -773,19 +776,14 @@ class DesktopConnectPlayback(
         }
     }
 
-    private suspend fun pauseBeforeReturn(socket: DefaultClientWebSocketSession, generation: Long, reason: String): Boolean {
+    private suspend fun pauseBeforeReturn(socket: DefaultClientWebSocketSession, generation: Long, reason: String, pause: ConnectClientFrame): Boolean {
         val receipt = kotlinx.coroutines.CompletableDeferred<Unit>()
         pauseReceipt = generation to receipt
         return try {
             com.music.bitchord.data.connect.confirmHandoff(
                 pauseAndFlush = {
-                    val pause = ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE).copy(
-                        clientMs = generation,
-                        sessionId = currentSessionId,
-                        sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
-                    )
                     sendMutex.withLock {
-                        socket.send(Frame.Text(json.encodeToString(sessionFrame(pause))))
+                        socket.send(Frame.Text(json.encodeToString(pause)))
                         socket.flush()
                     }
                     receipt.await()
@@ -812,12 +810,13 @@ class DesktopConnectPlayback(
     private suspend fun sendRaw(target: DefaultClientWebSocketSession, frame: ConnectClientFrame) {
         sendMutex.withLock {
             if (session !== target) return
-            try {
-                target.send(Frame.Text(json.encodeToString(sessionFrame(frame))))
-            } catch (error: Exception) {
-                CrossControlLog.record(CrossControlLog.CAT_CONNECTION, "Send failed: ${error.javaClass.simpleName}", currentSessionId)
-                target.coroutineContext[kotlinx.coroutines.Job]?.cancel()
-            }
+            com.music.bitchord.data.connect.sendOnSession(
+                send = { target.send(Frame.Text(json.encodeToString(sessionFrame(frame)))) },
+                onFailure = { error ->
+                    CrossControlLog.record(CrossControlLog.CAT_CONNECTION, "Send failed: ${error.javaClass.simpleName}", currentSessionId)
+                    target.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+                },
+            )
         }
     }
 

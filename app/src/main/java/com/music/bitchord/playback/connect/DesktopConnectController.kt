@@ -162,6 +162,7 @@ object DesktopConnectController {
     }
 
     fun onForeground() {
+        AndroidConnectHost.checkListener()
         val target = playback ?: return
         if (_state.value.connected) {
             target.requestSync()
@@ -568,7 +569,7 @@ object DesktopConnectController {
             _state.value.targetDeviceId == deviceId
         ) {
             manualDisconnect = true
-        rememberOutput(null)
+            rememberOutput(null)
             reconnectJob?.cancel()
             reconnectJob = null
             playback?.disconnect(resumeHere = false)
@@ -639,6 +640,7 @@ object DesktopConnectController {
 
     internal fun onConnected(device: SavedDesktopDevice, liveName: String?) {
         rememberOutput(device.deviceId)
+        CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "PC is the selected playback output")
         val resolvedName = liveName?.takeIf { it.isNotBlank() } ?: device.name
         synchronized(lock) {
             savedDevices[device.deviceId] = device.copy(
