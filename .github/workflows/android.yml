@@ -21,18 +21,77 @@ jobs:
         cache: gradle
 
     - name: Setup Secrets (Keystore & local.properties)
+      id: signing
+      shell: bash
+      env:
+        LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+        LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+        LISTEN_TOGETHER_SERVER: ${{ secrets.LISTEN_TOGETHER_SERVER }}
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
       run: |
-        echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
-        echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
-        echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties
+        set -euo pipefail
+        umask 077
+        printf 'LASTFM_API_KEY=%s\nLASTFM_SECRET=%s\nLISTEN_TOGETHER_SERVER=%s\n' \
+          "$LASTFM_API_KEY" "$LASTFM_SECRET" "$LISTEN_TOGETHER_SERVER" > local.properties
 
-        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > bitchord-release.jks
-        {
-          echo "storeFile=bitchord-release.jks"
-          echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
-          echo "keyAlias=${{ secrets.KEY_ALIAS }}"
-          echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
-        } > keystore.properties
+        # Never silently substitute a test key for a partially configured or
+        # invalid production key. Main must always use the real release key.
+        configured=0
+        for value in "$KEYSTORE_BASE64" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD"; do
+          if [[ -n "$value" ]]; then
+            configured=$((configured + 1))
+          fi
+        done
+
+        if [[ "$configured" -eq 4 ]]; then
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > bitchord-release.jks
+          test -s bitchord-release.jks
+          keytool -list -keystore bitchord-release.jks -storepass:env KEYSTORE_PASSWORD \
+            -alias "$KEY_ALIAS" >/dev/null
+          echo "artifact_suffix=signed" >> "$GITHUB_OUTPUT"
+        elif [[ "$configured" -eq 0 && "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" != main ]]; then
+          # Temporary development-only fallback: all three modules share the
+          # same freshly generated key, including the watch APK bundled in the phone.
+          echo "::warning::Release signing secrets are absent. Using an ephemeral TEST key; these APKs cannot update official installations or test APKs from earlier runs."
+          export KEYSTORE_PASSWORD=android
+          export KEY_ALIAS=androiddebugkey
+          export KEY_PASSWORD=android
+          keytool -genkeypair -keystore bitchord-release.jks -storetype JKS \
+            -storepass:env KEYSTORE_PASSWORD -keypass:env KEY_PASSWORD \
+            -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
+            -dname "CN=BitChord CI Test, O=BitChord, C=US" -noprompt
+          echo "artifact_suffix=test-signed" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::Configure all four release signing secrets. Test signing is only allowed for manual builds of non-main branches when all four are absent."
+          exit 1
+        fi
+
+        # Escape Java properties so passwords are read exactly as configured.
+        python3 - <<'PY'
+        import os
+        from pathlib import Path
+
+        def escape(value):
+            escaped = []
+            raw = value.encode("utf-16-be", errors="surrogatepass")
+            for i in range(0, len(raw), 2):
+                n = int.from_bytes(raw[i:i + 2], "big")
+                escaped.append(chr(n) if 33 <= n <= 126 and chr(n) not in "\\=:#!"
+                               else f"\\u{n:04x}")
+            return "".join(escaped)
+
+        props = {"storeFile": "bitchord-release.jks",
+                 "storePassword": os.environ["KEYSTORE_PASSWORD"],
+                 "keyAlias": os.environ["KEY_ALIAS"],
+                 "keyPassword": os.environ["KEY_PASSWORD"]}
+        Path("keystore.properties").write_text(
+            "".join(f"{key}={escape(value)}\n" for key, value in props.items()),
+            encoding="ascii",
+        )
+        PY
 
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
@@ -43,23 +102,20 @@ jobs:
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: bitchord-prod-release-signed
+        name: bitchord-prod-release-${{ steps.signing.outputs.artifact_suffix }}
         path: app/build/outputs/apk/prod/release/*.apk
 
-    # Built by the same assembleProdRelease, with the same key. The watch app
-    # only pairs with a phone app signed by the same key, so a prod watch APK
-    # for these phone builds can only come from here, never a local build.
+    # The watch APK is built and signed with the same key as the phone APK.
     - name: Upload Wear OS APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: bitchord-wear-prod-release-signed
+        name: bitchord-wear-prod-release-${{ steps.signing.outputs.artifact_suffix }}
         path: wearos/build/outputs/apk/prod/release/*.apk
 
-    # The same assembleProdRelease builds the TV app too, with the same key, so
-    # release TV APKs come from this run instead of a local machine.
+    # TV uses the same signing mode as the phone and watch.
     - name: Upload Android TV APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: bitchord-tv-prod-release-signed
+        name: bitchord-tv-prod-release-${{ steps.signing.outputs.artifact_suffix }}
         path: tv/build/outputs/apk/prod/release/*.apk
         if-no-files-found: error
