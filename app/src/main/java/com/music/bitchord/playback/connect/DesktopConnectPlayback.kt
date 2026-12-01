@@ -576,6 +576,11 @@ class DesktopConnectPlayback(
         val localPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val localIdx = player?.currentMediaItemIndex ?: -1
 
+        if (wasPlayingLocal && player?.currentMediaItem?.toSong()?.let(::isLocalOnlySong) == true) {
+            DesktopConnectController.disconnect(false)
+            say("Local phone files cannot be played on PC")
+            return
+        }
         active = true
         frame.queue?.let { remoteQueue = it }
         frame.state?.let { s ->

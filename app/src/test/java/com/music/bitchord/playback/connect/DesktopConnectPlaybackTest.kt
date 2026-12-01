@@ -16,6 +16,21 @@ import org.junit.Test
 class DesktopConnectPlaybackTest {
 
     @Test
+    fun reopeningOnlyRestoresTheSelectedIdleRoute() {
+        val disconnected = com.music.bitchord.data.connect.CrossControlConnectionState.DISCONNECTED
+        fun restore(id: String? = "selected", enabled: Boolean = true, busy: Boolean = false, incoming: Boolean = false) =
+            com.music.bitchord.data.connect.canRestoreRemoteOutput(id, enabled, disconnected, busy, incoming)
+        assertTrue(restore())
+        assertFalse(restore(id = null))
+        assertFalse(restore(enabled = false))
+        assertFalse(restore(busy = true))
+        assertFalse(restore(incoming = true))
+        assertFalse(com.music.bitchord.data.connect.canRestoreRemoteOutput(
+            "selected", true, com.music.bitchord.data.connect.CrossControlConnectionState.CONNECTING, false, false,
+        ))
+    }
+
+    @Test
     fun brokenSocketInvalidatesRouteBeforeTheCommandReturns() = kotlinx.coroutines.runBlocking {
         for (action in listOf("play", "pause", "seek")) {
             var connected = true

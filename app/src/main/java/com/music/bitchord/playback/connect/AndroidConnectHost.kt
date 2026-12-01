@@ -212,21 +212,21 @@ object AndroidConnectHost {
                         engine.stop(gracePeriodMillis = 0L, timeoutMillis = 250L)
                         return@launch
                     }
-                server = engine
-                boundPort = actualPort
-                registerNsd(app, actualPort)
-                startUdpListener()
-                startHeartbeat()
-                _state.update {
-                    it.copy(
-                        running = true,
-                        port = actualPort,
-                        deviceId = deviceId,
-                        deviceName = deviceName,
-                        pin = currentPin,
-                    )
-                }
-                starting = false
+                    server = engine
+                    boundPort = actualPort
+                    registerNsd(app, actualPort)
+                    startUdpListener()
+                    startHeartbeat()
+                    _state.update {
+                        it.copy(
+                            running = true,
+                            port = actualPort,
+                            deviceId = deviceId,
+                            deviceName = deviceName,
+                            pin = currentPin,
+                        )
+                    }
+                    starting = false
                 }
                 Log.i(TAG, "AndroidConnectHost listening on :$actualPort")
             }.onFailure { err ->

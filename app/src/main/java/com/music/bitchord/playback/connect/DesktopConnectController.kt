@@ -170,8 +170,12 @@ object DesktopConnectController {
         }
         probeSavedDevices()
         val id = prefs?.getString(KEY_ROUTE, null) ?: return
-        if (!_autoReconnect.value || manualDisconnect || _state.value.connectionState.isInProgress) return
-        if (!target.canAutoAttach() || AndroidConnectHost.state.value.connectedClientsCount > 0 || CastController.state.value.casting || WearBridge.watchOutput.value.active) return
+        val restore = com.music.bitchord.data.connect.canRestoreRemoteOutput(
+            id, _autoReconnect.value && !manualDisconnect, _state.value.connectionState,
+            locallyBusy = !target.canAutoAttach() || CastController.state.value.casting || WearBridge.watchOutput.value.active,
+            hasIncomingController = AndroidConnectHost.state.value.connectedClientsCount > 0,
+        )
+        if (!restore) return
         connect(id, isReconnect = true)
     }
 
