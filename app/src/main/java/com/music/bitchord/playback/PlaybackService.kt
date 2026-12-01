@@ -1102,6 +1102,9 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (AndroidConnectHost.state.value.connectedClientsCount > 0) {
+                com.music.bitchord.data.connect.CrossControlLog.record("Playback", "playWhenReady=$playWhenReady reason=$reason state=${player?.playbackState}")
+            }
             // The audio controller may use an end-of-item hold to hand off late.
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 crossfade?.cancelAutoMixVisual()
@@ -2048,7 +2051,7 @@ class PlaybackService : MediaLibraryService() {
         CastController.attach(castPlayback)
         DesktopConnectController.ensureStarted(this)
         DesktopConnectController.attach(desktopConnectPlayback)
-        AndroidConnectHost.start(this) { player }
+        AndroidConnectHost.start(this, { (mediaSession?.player ?: player)?.play() }) { player }
     }
 
     /**

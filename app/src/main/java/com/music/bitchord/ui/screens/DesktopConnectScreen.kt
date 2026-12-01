@@ -118,6 +118,18 @@ fun DesktopConnectScreen(
     ) {
         SettingsPageTitle("Cross Control Settings")
 
+        var tipsOpen by rememberSaveable { mutableStateOf(false) }
+        TextButton(onClick = { tipsOpen = !tipsOpen }) { Text(if (tipsOpen) "Hide troubleshooting" else "Troubleshoot") }
+        if (tipsOpen) {
+            Text(
+                "Use the same Wi-Fi subnet on both devices. Guest Wi-Fi or client isolation can prevent pairing. " +
+                    "If discovery fails, enter the PC’s IP and listener port manually. With Tailscale, use the PC’s Tailscale address. " +
+                    "Check the PC firewall in Cross Control settings. If the phone disconnects with the screen off, " +
+                    "set BitChord battery usage to Unrestricted in Android settings.",
+                modifier = Modifier.padding(16.dp),
+            )
+        }
+
         state.error?.let { err ->
             SettingsGroup {
                 Row(

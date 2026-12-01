@@ -164,6 +164,7 @@ object AndroidConnectHost {
 
     @Volatile private var appContext: Context? = null
     @Volatile private var prefs: SharedPreferences? = null
+    @Volatile private var startPlayback: (() -> Unit)? = null
     @Volatile private var playerProvider: (() -> ExoPlayer?)? = null
     @Volatile private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     @Volatile private var boundPort: Int = ConnectProtocol.DEFAULT_PORT
@@ -184,10 +185,11 @@ object AndroidConnectHost {
     fun currentPort(): Int = boundPort
 
     @Synchronized
-    fun start(context: Context, player: () -> ExoPlayer?) {
+    fun start(context: Context, playOnSession: (() -> Unit)? = null, player: () -> ExoPlayer?) {
         CrossControlLog.sink = { Log.d(TAG, it) }
         val app = context.applicationContext
         appContext = app
+        startPlayback = playOnSession ?: { player()?.play() }
         playerProvider = player
         if (prefs == null) {
             prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -243,6 +245,8 @@ object AndroidConnectHost {
         if (running != null) {
             runCatching { running.stop(gracePeriodMillis = 200L, timeoutMillis = 800L) }
         }
+        startPlayback = null
+        playerProvider = null
         _state.update { it.copy(running = false, connectedClientsCount = 0) }
     }
 
@@ -563,7 +567,26 @@ object AndroidConnectHost {
             }
             ConnectProtocol.FRAME_CONTROL -> {
                 if (!active.markCommandSeen(message.commandId)) return
-                kotlinx.coroutines.withContext(Dispatchers.Main) { handleControlMain(message) }
+                val accepted = kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    val player = playerProvider?.invoke() ?: return@withContext false
+                    handleControlMain(message)
+                    when (message.action) {
+                        ConnectProtocol.ACTION_PLAY -> player.playWhenReady
+                        ConnectProtocol.ACTION_LOAD_QUEUE -> !message.tracks.isNullOrEmpty() && player.playWhenReady == (message.play != false)
+                        ConnectProtocol.ACTION_PAUSE -> !player.playWhenReady
+                        else -> true
+                    }
+                }
+                if (!accepted) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "command_rejected",
+                        message = "Phone playback could not apply the command.", commandId = message.commandId))
+                    return
+                }
+                if (message.commandId != null) {
+                    sendFrame(active, kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        buildStateFrame(true, active.sessionId, active.sessionEpoch).copy(commandId = message.commandId)
+                    })
+                }
                 if (message.action == ConnectProtocol.ACTION_PAUSE && message.clientMs != null) {
                     sendFrame(
                         active,
@@ -597,13 +620,13 @@ object AndroidConnectHost {
         when (action) {
             ConnectProtocol.ACTION_PLAY -> {
                 if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
-                player.play()
+                startPlayback?.invoke()
             }
             ConnectProtocol.ACTION_PAUSE, ConnectProtocol.ACTION_STOP -> player.pause()
             ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE -> {
                 if (player.isPlaying || player.playWhenReady) player.pause() else {
                     if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
-                    player.play()
+                    startPlayback?.invoke()
                 }
             }
             ConnectProtocol.ACTION_SEEK -> message.positionMs?.let { player.seekTo(it.coerceAtLeast(0L)) }
@@ -623,7 +646,7 @@ object AndroidConnectHost {
                     player.setMediaItems(items, idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
                     player.prepare()
                     message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
-                    if (message.play != false) player.play() else player.pause()
+                    if (message.play != false) startPlayback?.invoke() else player.pause()
                 }
             }
             ConnectProtocol.ACTION_JUMP_TO -> {
@@ -632,7 +655,7 @@ object AndroidConnectHost {
                     ?: (0 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == vid }
                 if (idx != null) {
                     player.seekTo(idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
-                    if (message.play != false) player.play() else player.pause()
+                    if (message.play != false) startPlayback?.invoke() else player.pause()
                 }
             }
         }

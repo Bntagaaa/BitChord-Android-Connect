@@ -155,6 +155,25 @@ object DesktopConnectController {
     private val _autoReconnect = MutableStateFlow(true)
     val autoReconnect: StateFlow<Boolean> = _autoReconnect.asStateFlow()
 
+    private const val KEY_ROUTE = "last_remote_output"
+
+    private fun rememberOutput(id: String?) {
+        prefs?.edit()?.putString(KEY_ROUTE, id)?.apply()
+    }
+
+    fun onForeground() {
+        val target = playback ?: return
+        if (_state.value.connected) {
+            target.requestSync()
+            return
+        }
+        probeSavedDevices()
+        val id = prefs?.getString(KEY_ROUTE, null) ?: return
+        if (!_autoReconnect.value || manualDisconnect || _state.value.connectionState.isInProgress) return
+        if (!target.canAutoAttach() || AndroidConnectHost.state.value.connectedClientsCount > 0 || CastController.state.value.casting || WearBridge.watchOutput.value.active) return
+        connect(id, isReconnect = true)
+    }
+
     fun setAutoReconnect(enabled: Boolean) {
         _autoReconnect.value = enabled
         prefs?.edit()?.putBoolean(KEY_AUTO_RECONNECT, enabled)?.apply()
@@ -212,11 +231,14 @@ object DesktopConnectController {
 
     fun attach(target: DesktopConnectPlayback) {
         playback = target
-        probeSavedDevices()
+        onForeground()
     }
 
     fun detach(target: DesktopConnectPlayback) {
-        if (playback === target) playback = null
+        if (playback !== target) return
+        playback = null
+        reconnectJob?.cancel()
+        onDisconnected()
     }
 
     /**
@@ -383,6 +405,7 @@ object DesktopConnectController {
             return
         }
         if (!isReconnect) {
+            rememberOutput(null)
             reconnectJob?.cancel()
             reconnectJob = null
         }
@@ -411,6 +434,7 @@ object DesktopConnectController {
 
     fun cancelConnect() {
         manualDisconnect = true
+        rememberOutput(null)
         reconnectJob?.cancel()
         reconnectJob = null
         playback?.disconnect(resumeHere = false)
@@ -515,6 +539,7 @@ object DesktopConnectController {
 
     fun disconnect(resumeHere: Boolean) {
         manualDisconnect = true
+        rememberOutput(null)
         reconnectJob?.cancel()
         reconnectJob = null
         if (resumeHere && playback?.active == true) {
@@ -543,6 +568,7 @@ object DesktopConnectController {
             _state.value.targetDeviceId == deviceId
         ) {
             manualDisconnect = true
+        rememberOutput(null)
             reconnectJob?.cancel()
             reconnectJob = null
             playback?.disconnect(resumeHere = false)
@@ -590,6 +616,8 @@ object DesktopConnectController {
         publishDevices()
     }
 
+    internal fun onCommandError() { _state.update { it.copy(error = "PC could not apply the playback command.") } }
+
     fun clearError() {
         _state.update { it.copy(error = null) }
     }
@@ -610,6 +638,7 @@ object DesktopConnectController {
     }
 
     internal fun onConnected(device: SavedDesktopDevice, liveName: String?) {
+        rememberOutput(device.deviceId)
         val resolvedName = liveName?.takeIf { it.isNotBlank() } ?: device.name
         synchronized(lock) {
             savedDevices[device.deviceId] = device.copy(

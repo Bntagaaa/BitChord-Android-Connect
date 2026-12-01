@@ -253,6 +253,7 @@ class DesktopConnectPlayback(
                     currentSessionEpoch = 0L
                     main.post {
                         if (connectionGeneration == routeGeneration) {
+                            activeDevice = null
                             teardownLocal(resumeHere = false)
                             DesktopConnectController.onDisconnected(
                                 errorMessage = disconnectError,
@@ -348,6 +349,7 @@ class DesktopConnectPlayback(
             if (notifyController) DesktopConnectController.onDisconnected()
         } else {
             main.post {
+                if (generation != routeGeneration) return@post
                 teardownLocal(false)
                 if (notifyController) DesktopConnectController.onDisconnected()
             }
@@ -524,6 +526,7 @@ class DesktopConnectPlayback(
             return
         }
         when (frame.type) {
+            ConnectProtocol.FRAME_ERROR -> DesktopConnectController.onCommandError()
             ConnectProtocol.FRAME_PAUSED -> {
                 pauseReceipt?.takeIf { it.first == frame.clientMs }?.second?.complete(Unit)
             }
@@ -601,7 +604,7 @@ class DesktopConnectPlayback(
                     ?: ConnectQueueState(seq = s.queueSeq, index = 0, items = listOfNotNull(s.track))
                 adoptRemoteQueueIntoPhone(queueToAdopt, s.track?.videoId, s.positionMs)
             }
-            player != null && localIdx in 0 until player.mediaItemCount -> {
+            !isReconnect && player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Phone was paused with a loaded track and PC was empty -> mirror it onto PC paused.
                 sendQueueLoad(player, localIdx, localPos, play = false)
             }
@@ -761,9 +764,12 @@ class DesktopConnectPlayback(
         return out
     }
 
+    internal fun requestSync() = sendControl(ConnectClientFrame.sync())
+
     private fun sendControl(frame: ConnectClientFrame) {
+        val socket = session ?: return
         scope.launch(Dispatchers.IO) {
-            sendFrame(frame)
+            sendRaw(socket, frame)
         }
     }
 
@@ -779,7 +785,7 @@ class DesktopConnectPlayback(
                         sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
                     )
                     sendMutex.withLock {
-                        socket.send(Frame.Text(json.encodeToString(pause)))
+                        socket.send(Frame.Text(json.encodeToString(sessionFrame(pause))))
                         socket.flush()
                     }
                     receipt.await()
@@ -796,10 +802,22 @@ class DesktopConnectPlayback(
         sendRaw(current, frame)
     }
 
+    private fun sessionFrame(frame: ConnectClientFrame): ConnectClientFrame =
+        if (frame.type != ConnectProtocol.FRAME_CONTROL) frame else frame.copy(
+            sessionId = currentSessionId,
+            sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
+            commandId = frame.commandId ?: java.util.UUID.randomUUID().toString(),
+        )
+
     private suspend fun sendRaw(target: DefaultClientWebSocketSession, frame: ConnectClientFrame) {
         sendMutex.withLock {
-            runCatching { target.send(Frame.Text(json.encodeToString(frame))) }
-                .onFailure { Log.w(TAG, "Failed to send connect frame ${frame.type}/${frame.action}", it) }
+            if (session !== target) return
+            try {
+                target.send(Frame.Text(json.encodeToString(sessionFrame(frame))))
+            } catch (error: Exception) {
+                CrossControlLog.record(CrossControlLog.CAT_CONNECTION, "Send failed: ${error.javaClass.simpleName}", currentSessionId)
+                target.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            }
         }
     }
 
