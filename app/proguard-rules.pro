@@ -85,6 +85,12 @@
 -dontwarn jdk.dynalink.**
 -dontwarn org.ietf.jgss.**
 
+# Ktor 3.5.2 references this JDK-specific modifier in its reloading ZIP static
+# content implementation. Android's Connect server uses HTTP and WebSockets,
+# not that desktop file-watching path. Keep the suppression exact; this does
+# not provide the missing class or make ZIP file watching work on Android.
+-dontwarn com.sun.nio.file.SensitivityWatchEventModifier
+
 # ---- "BitChord for Wear OS": the ADB client that installs the watch app ----
 # libadb-android drives the pairing and transport through Conscrypt and SPAKE2,
 # both of which reach their native halves by name.
