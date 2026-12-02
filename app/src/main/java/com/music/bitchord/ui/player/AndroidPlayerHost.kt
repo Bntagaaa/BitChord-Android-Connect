@@ -274,15 +274,15 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override val desktopConnectState: StateFlow<DesktopConnectUi> by lazy {
         DesktopConnectController.ensureStarted(app)
-        DesktopConnectController.state
-            .map {
+        combine(DesktopConnectController.state, com.music.bitchord.playback.connect.AndroidConnectHost.state) { route, receiver ->
                 DesktopConnectUi(
                     supported = true,
-                    peers = it.devices.filter { device -> device.paired }.map { device ->
-                        DesktopPeerUi(device.id, device.name, device.connected)
+                    peers = route.devices.filter { device -> device.paired }.map { device ->
+                        val controlsPhone = receiver.controllers.any { it.deviceId == device.id }
+                        DesktopPeerUi(device.id, if (controlsPhone) "${device.name} · Controlling this phone" else device.name, device.connected)
                     },
-                    connectedName = it.connectedName,
-                    connecting = it.connecting || it.pairing,
+                    connectedName = route.connectedName,
+                    connecting = route.connecting || route.pairing,
                 )
             }
             .stateIn(scope, SharingStarted.Eagerly, DesktopConnectUi(supported = true))

@@ -153,9 +153,9 @@ fun DesktopConnectScreen(
         }
 
         val receiver by com.music.bitchord.playback.connect.AndroidConnectHost.state.collectAsStateWithLifecycle()
-        receiver.controllerNames.forEach { (sessionId, name) ->
-            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectController(sessionId) }) {
-                Text("Disconnect $name")
+        receiver.controllers.forEach { peer ->
+            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectController(peer.sessionId) }) {
+                Text("Disconnect ${peer.name}")
             }
         }
         if (state.connected || DesktopConnectController.remoteOutputSelected) {
@@ -209,6 +209,7 @@ fun DesktopConnectScreen(
                         device.connectionState.isInProgress -> device.connectionState.statusLabel()
                         device.connectionState == CrossControlConnectionState.FAILED -> "Connection failed · ${device.host}"
                         device.connected -> "Connected · ${device.host}"
+                        receiver.controllers.any { it.deviceId == device.id } -> "Connected · Controlling this phone"
                         device.paired && device.online -> "${device.host} · Paired"
                         device.paired -> "${device.host}:${device.port} · Disconnected"
                         else -> "${device.host} · Tap to pair with PIN"

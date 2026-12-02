@@ -114,6 +114,8 @@ object AndroidConnectHost {
     private const val MAX_HTTP_BODY_BYTES = 16_384
     private const val MAX_WS_FRAME_BYTES = 262_144L
 
+    data class ConnectedController(val sessionId: String, val deviceId: String?, val name: String)
+
     data class State(
         val running: Boolean = false,
         val port: Int = ConnectProtocol.DEFAULT_PORT,
@@ -121,7 +123,7 @@ object AndroidConnectHost {
         val deviceName: String = "",
         val pin: String = "",
         val connectedClientsCount: Int = 0,
-        val controllerNames: Map<String, String> = emptyMap(),
+        val controllers: List<ConnectedController> = emptyList(),
     )
 
     private class ActiveSession(
@@ -271,8 +273,10 @@ object AndroidConnectHost {
         }
         startPlayback = null
         playerProvider = null
-        _state.update { it.copy(running = false, connectedClientsCount = 0, controllerNames = emptyMap()) }
+        _state.update { it.copy(running = false, connectedClientsCount = 0, controllers = emptyList()) }
     }
+
+    private fun connectedControllers() = sessions.values.map { ConnectedController(it.sessionId, it.returnDeviceId, it.clientName) }
 
     fun disconnectController(sessionId: String) {
         val entry = sessions[sessionId] ?: return
@@ -484,7 +488,7 @@ object AndroidConnectHost {
                         }
                     }
                     sessions[sessionId] = active
-                    _state.update { it.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
+                    _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                     CrossControlLog.record(
                         CrossControlLog.CAT_CONNECTION,
                         "Inbound connection established from ${client.clientName}",
@@ -512,7 +516,7 @@ object AndroidConnectHost {
                         Log.d(TAG, "ws session ended: ${e.message}")
                     } finally {
                         if (sessions.remove(sessionId, active)) {
-                            _state.update { it.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
+                            _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                             CrossControlLog.record(
                                 CrossControlLog.CAT_SESSION,
                                 "Inbound session closed for ${client.clientName}",
@@ -803,7 +807,7 @@ object AndroidConnectHost {
                     runCatching { active.session.send(Frame.Text(encoded)) }
                         .onFailure {
                             sessions.remove(active.sessionId)
-                            _state.update { s -> s.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
+                            _state.update { s -> s.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                         }
                 }
             }
