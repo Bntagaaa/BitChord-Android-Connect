@@ -53,6 +53,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +71,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -331,10 +333,17 @@ object AndroidConnectHost {
         }
     }
 
-    private fun startKtorServer(
+    private suspend fun startKtorServer(
         port: Int,
     ): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
-        fun create(bindPort: Int) = embeddedServer(CIO, host = "0.0.0.0", port = bindPort) {
+        // CIO also reports bind failures from its background server job. Keep that job
+        // in a supervised scope so startSuspend can handle a collision without killing Android.
+        val reportServerFailure = CoroutineExceptionHandler { _, error ->
+            if (error !is BindException) Log.e(TAG, "Cross Control listener failed", error)
+        }
+        fun create(bindPort: Int) = scope.embeddedServer(
+            CIO, host = "0.0.0.0", port = bindPort, parentCoroutineContext = reportServerFailure,
+        ) {
             install(WebSockets) {
                 pingPeriodMillis = 15_000L
                 timeoutMillis = 30_000L
@@ -528,15 +537,24 @@ object AndroidConnectHost {
             }
         }
 
-        val engine = try {
-            create(port).also { it.start(wait = false) }
-        } catch (_: Exception) {
-            create(0).also { it.start(wait = false) }
+        suspend fun bind(bindPort: Int): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
+            val listener = create(bindPort)
+            try {
+                listener.startSuspend(wait = false)
+                return listener to listener.engine.resolvedConnectors().single().port
+            } catch (error: Exception) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { listener.stopSuspend(gracePeriodMillis = 0L, timeoutMillis = 500L) }
+                }
+                throw error
+            }
         }
-        val actualPort = runCatching {
-            kotlinx.coroutines.runBlocking { engine.engine.resolvedConnectors().firstOrNull()?.port }
-        }.getOrNull() ?: port
-        return engine to actualPort
+        return try {
+            bind(port)
+        } catch (_: BindException) {
+            Log.i(TAG, "Cross Control port $port already in use; requesting an available port")
+            bind(0)
+        }
     }
 
     private suspend fun snapshotWelcomeFrame(sessionId: String, epoch: Long): ConnectServerFrame =
