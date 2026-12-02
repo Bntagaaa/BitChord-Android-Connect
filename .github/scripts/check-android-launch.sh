@@ -15,7 +15,7 @@ for launch in 1 2; do
   grep -q 'Status: ok' <<< "$output"
   sleep 12
   adb shell pidof "$package"
-  adb shell dumpsys activity activities | grep -E 'ResumedActivity:.*com\.dev\.bitchord/'
+  adb shell dumpsys activity activities | grep -Ei 'resumedActivity[=:].*com\.dev\.bitchord/'
   crashes=$(adb logcat -b crash -d)
   if grep -Eq 'Process: com\.dev\.bitchord([,: ]|$)|>>> com\.dev\.bitchord([ :]|$)' <<< "$crashes"; then
     exit 1

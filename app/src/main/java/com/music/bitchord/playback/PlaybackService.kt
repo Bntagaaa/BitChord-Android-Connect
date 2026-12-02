@@ -2052,9 +2052,13 @@ class PlaybackService : MediaLibraryService() {
         // whose queue is already restored.
         CastController.ensureStarted(this)
         CastController.attach(castPlayback)
-        DesktopConnectController.ensureStarted(this)
-        DesktopConnectController.attach(desktopConnectPlayback)
-        AndroidConnectHost.start(this, { (mediaSession?.player ?: player)?.play() }) { player }
+        try {
+            DesktopConnectController.ensureStarted(this)
+            AndroidConnectHost.start(this, { (mediaSession?.player ?: player)?.play() }) { player }
+            DesktopConnectController.attach(desktopConnectPlayback)
+        } catch (error: RuntimeException) {
+            DesktopConnectController.reportStartupFailure(error)
+        }
     }
 
     /**

@@ -162,14 +162,26 @@ object DesktopConnectController {
     }
 
     fun onForeground() {
-        AndroidConnectHost.checkListener()
         val target = playback ?: return
-        if (_state.value.connected) {
-            target.requestSync()
-            return
+        scope.launch(Dispatchers.Main) {
+            if (playback !== target) return@launch
+            try {
+                AndroidConnectHost.checkListener()
+                if (_state.value.connected) {
+                    target.requestSync()
+                } else {
+                    probeSavedDevices()
+                    restoreOutput()
+                }
+            } catch (error: RuntimeException) {
+                reportStartupFailure(error)
+            }
         }
-        probeSavedDevices()
-        restoreOutput()
+    }
+
+    internal fun reportStartupFailure(error: RuntimeException) {
+        Log.w(TAG, "Cross Control initialization failed", error)
+        _state.update { it.copy(error = "Cross Control could not start. Reopen the app to retry.") }
     }
 
     private fun restoreOutput(reachableId: String? = null) {
@@ -228,9 +240,14 @@ object DesktopConnectController {
             started = true
         }
         val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
-        })
+        try {
+            manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+            })
+        } catch (error: RuntimeException) {
+            // Device policy or callback limits can prevent registration. Periodic probes still work.
+            Log.w(TAG, "Network callback unavailable; using periodic discovery", error)
+        }
         scope.launch {
             while (isActive) {
                 if (playback != null && !_state.value.connected) probeSavedDevices()
