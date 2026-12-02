@@ -6,6 +6,7 @@ apk=$(find app/build/outputs/apk/dev/debug -name '*x86_64*.apk' -print -quit)
 test -n "$apk"
 adb install -g "$apk"
 adb logcat -b crash -c
+adb logcat -b main -c
 listener_pid=
 cleanup() {
   adb logcat -b crash -d
@@ -37,7 +38,8 @@ for launch in 1 2; do
   fi
 done
 # The app must actually bring up Cross Control on the alternate port.
-logs=$(adb logcat -d -s BitChordConnectHost:I)
+logs=$(adb logcat -d -s BitChordAndroidConnect:I)
 printf '%s\n' "$logs"
 grep -q 'port 17420 already in use' <<< "$logs"
-grep -Eq 'listening on :[0-9]+' <<< "$logs"
+fallback_port=$(sed -n '/port 17420 already in use/,$s/.*listening on :\([0-9][0-9]*\).*/\1/p' <<< "$logs" | tail -n 1)
+[[ -n "$fallback_port" && "$fallback_port" != 17420 ]]
