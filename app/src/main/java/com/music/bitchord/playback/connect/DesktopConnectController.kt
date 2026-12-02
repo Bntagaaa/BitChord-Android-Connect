@@ -548,6 +548,9 @@ object DesktopConnectController {
         pairAndConnect(parsed.host, port, pin)
     }
 
+    val remoteOutputSelected: Boolean get() = playback?.active == true
+    internal val explicitlyDisconnected: Boolean get() = manualDisconnect
+
     internal fun takeLocalOwnership() {
         if (_state.value.run { connected || connecting } || playback?.active == true) {
             disconnect(resumeHere = false)
@@ -555,6 +558,8 @@ object DesktopConnectController {
             rememberOutput(null)
         }
     }
+
+    fun selectLocalOutput() { playback?.selectLocalOutput() }
 
     fun disconnect(resumeHere: Boolean) {
         manualDisconnect = true
@@ -621,6 +626,20 @@ object DesktopConnectController {
             java.security.MessageDigest.isEqual(reverseToken(it.token).toByteArray(), token.toByteArray())
         }?.let { AndroidPairedPeer(it.deviceId, it.name, "pc", token) }
     }
+
+    internal fun peerDisconnected() {
+        manualDisconnect = true
+        rememberOutput(null)
+        reconnectJob?.cancel()
+    }
+
+    internal fun returnDevice(clientId: String, advertised: String?, reverse: Boolean, address: String): String? =
+        synchronized(lock) {
+            savedDevices.values.firstOrNull {
+                if (reverse) it.deviceId == clientId else it.deviceId == advertised &&
+                    (it.pairedClientId == clientId || (it.pairedClientId == null && it.host == address))
+            }?.deviceId
+        }
 
     internal fun rememberReturnRoute(clientId: String, id: String, name: String, host: String, port: Int, token: String) {
         if (id.isBlank() || id.length > 128 || port !in 1..65535) return

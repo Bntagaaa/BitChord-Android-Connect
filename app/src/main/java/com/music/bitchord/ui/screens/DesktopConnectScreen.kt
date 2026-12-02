@@ -152,7 +152,13 @@ fun DesktopConnectScreen(
             Spacer(Modifier.height(14.dp))
         }
 
-        if (state.connected) {
+        val receiver by com.music.bitchord.playback.connect.AndroidConnectHost.state.collectAsStateWithLifecycle()
+        if (receiver.connectedClientsCount > 0) {
+            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectControllers() }) {
+                Text("Disconnect connected controllers (${receiver.connectedClientsCount})")
+            }
+        }
+        if (state.connected || DesktopConnectController.remoteOutputSelected) {
             SettingsGroup(
                 header = "Active speaker",
                 footer = "Audio plays directly on your PC. Controls, queue, progress, and hardware volume buttons on this phone stay synced.",
@@ -173,7 +179,7 @@ fun DesktopConnectScreen(
                 RowDivider()
                 SettingsRow(
                     icon = Icons.Rounded.PhoneAndroid,
-                    title = "Switch playback back to phone",
+                    title = "Disconnect and play on this phone",
                     subtitle = "Pause PC and continue listening here at the current position",
                     onClick = { DesktopConnectController.disconnect(resumeHere = true) },
                 )

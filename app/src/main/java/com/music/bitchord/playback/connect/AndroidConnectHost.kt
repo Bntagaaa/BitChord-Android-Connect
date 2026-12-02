@@ -124,6 +124,8 @@ object AndroidConnectHost {
     )
 
     private class ActiveSession(
+        val returnDeviceId: String?,
+        var mayTakeOutput: Boolean = false,
         val sessionId: String,
         val sessionEpoch: Long,
         val clientId: String,
@@ -269,6 +271,12 @@ object AndroidConnectHost {
         startPlayback = null
         playerProvider = null
         _state.update { it.copy(running = false, connectedClientsCount = 0) }
+    }
+
+    fun disconnectControllers() {
+        for (entry in sessions.values.toList()) scope.launch {
+            entry.session.close(CloseReason(CloseReason.Codes.NORMAL, "settings_disconnect"))
+        }
     }
 
     fun respondToPairRequest(requestId: String, allow: Boolean) {
@@ -452,6 +460,7 @@ object AndroidConnectHost {
                     val sessionId = UUID.randomUUID().toString()
                     val epoch = sessionEpochCounter.incrementAndGet()
                     val active = ActiveSession(
+                        returnDeviceId = DesktopConnectController.returnDevice(client.clientId, receiverId, pairedClient == null, call.request.origin.remoteHost),
                         sessionId = sessionId,
                         sessionEpoch = epoch,
                         clientId = client.clientId,
@@ -480,7 +489,11 @@ object AndroidConnectHost {
                         sessionId = sessionId,
                     )
                     try {
-                        val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch)
+                        active.mayTakeOutput = active.returnDeviceId != null && DesktopConnectController.state.value.connectedDeviceId == active.returnDeviceId
+                        val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch).copy(
+                            canReturnOutput = active.returnDeviceId != null,
+                            controlsPeer = active.mayTakeOutput,
+                        )
                         sendFrame(active, welcome)
 
                         for (frame in incoming) {
@@ -588,6 +601,28 @@ object AndroidConnectHost {
             }
             ConnectProtocol.FRAME_CONTROL -> {
                 if (!active.markCommandSeen(message.commandId)) return
+                if (message.action == ConnectProtocol.ACTION_PLAY_ON_CONTROLLER) {
+                    val peer = active.returnDeviceId
+                    if (peer == null) {
+                        sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "no_return_route", commandId = message.commandId))
+                    } else {
+                        kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.connect(peer) }
+                    }
+                    return
+                }
+                if (DesktopConnectController.state.value.connected &&
+                    !(active.mayTakeOutput && message.action in setOf(ConnectProtocol.ACTION_LOAD_QUEUE, ConnectProtocol.ACTION_CLAIM_OUTPUT))
+                ) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "owner_changed", commandId = message.commandId))
+                    return
+                }
+                if (message.action == ConnectProtocol.ACTION_LOAD_QUEUE || message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
+                    active.mayTakeOutput = false
+                }
+                if (message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.takeLocalOwnership() }
+                    return
+                }
                 val accepted = kotlinx.coroutines.withContext(Dispatchers.Main) {
                     val player = playerProvider?.invoke() ?: return@withContext false
                     handleControlMain(message)

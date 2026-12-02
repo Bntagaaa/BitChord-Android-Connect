@@ -182,7 +182,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // Picking an output of this phone is picking this phone: the receiver
         // is let go of, and the music carries on here if it was playing.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = true)
-        if (DesktopConnectController.state.value.connected) DesktopConnectController.disconnect(resumeHere = true)
+        if (DesktopConnectController.remoteOutputSelected) DesktopConnectController.selectLocalOutput()
         AudioRouting.select(id)
         WearBridge.leaveWatchOutput()
     }
@@ -199,7 +199,11 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // One speaker at a time: a receiver lets go first, quietly, and the
         // watch picks the queue up from where the phone's player is.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
-        if (DesktopConnectController.state.value.connected) DesktopConnectController.disconnect(resumeHere = false)
+        if (DesktopConnectController.remoteOutputSelected) {
+            showMessage("Select this phone as the speaker before switching to the watch.")
+            DesktopConnectController.selectLocalOutput()
+            return
+        }
         WearBridge.selectWatchOutput()
     }
 

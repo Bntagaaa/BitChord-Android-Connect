@@ -97,6 +97,7 @@ class DesktopConnectPlayback(
 
     @Volatile private var routeGeneration = 0L
     @Volatile private var pauseReceipt: Pair<Long, kotlinx.coroutines.CompletableDeferred<Unit>>? = null
+    @Volatile private var canReturnOutput = false
     private val sendMutex = Mutex()
     @Volatile private var session: DefaultClientWebSocketSession? = null
     private var connectionJob: Job? = null
@@ -150,10 +151,10 @@ class DesktopConnectPlayback(
 
     // ---- Connection lifecycle ---------------------------------------------------
 
-    fun canAutoAttach(): Boolean = !active && activeDevice == null && localPlayer()?.playWhenReady == false
+    fun canAutoAttach(): Boolean = activeDevice == null && localPlayer()?.playWhenReady == false
 
     fun connectTo(device: SavedDesktopDevice, isReconnect: Boolean = false) {
-        disconnectInternal(resumeHere = false, notifyController = false)
+        disconnectInternal(resumeHere = false, notifyController = false, keepOutput = active)
         activeDevice = device
         val connectionGeneration = routeGeneration
         lastAppliedSeq = -1L
@@ -173,6 +174,10 @@ class DesktopConnectPlayback(
             try {
                 if (!isReconnect) {
                     DesktopConnectController.onConnectionState(device.deviceId, CrossControlConnectionState.AUTHENTICATING)
+                }
+                // A cold service can attach the controller before its inbound listener has bound.
+                kotlinx.coroutines.withTimeoutOrNull(3000L) {
+                    while (!AndroidConnectHost.state.value.running) delay(50L)
                 }
                 wsClient.webSocket(
                     urlString = "ws://${device.host}:${device.port}/connect/ws",
@@ -225,7 +230,10 @@ class DesktopConnectPlayback(
                             handleServerFrame(device, serverFrame, isReconnect = isReconnect)
                         }
                         val reason = closeReason.await()
-                        if (reason?.code == CloseReason.Codes.VIOLATED_POLICY.code) {
+                        if (reason?.message == "settings_disconnect" && connectionGeneration == routeGeneration) {
+                            DesktopConnectController.peerDisconnected()
+                            wasConnected = false
+                        } else if (reason?.code == CloseReason.Codes.VIOLATED_POLICY.code) {
                             unauthorizedId = device.deviceId
                             failureReason = ConnectFailureReason.AUTH_FAILED
                             disconnectError = "Device was unpaired on PC. Pair again with the PIN."
@@ -256,7 +264,8 @@ class DesktopConnectPlayback(
                     main.post {
                         if (connectionGeneration == routeGeneration) {
                             activeDevice = null
-                            teardownLocal(resumeHere = false)
+                            if (unauthorizedId != null || DesktopConnectController.explicitlyDisconnected) teardownLocal(resumeHere = false)
+                            else if (active) { loading = true; onChanged() }
                             DesktopConnectController.onDisconnected(
                                 errorMessage = disconnectError,
                                 unauthorizedDeviceId = unauthorizedId,
@@ -294,7 +303,7 @@ class DesktopConnectPlayback(
         disconnectInternal(resumeHere = false, notifyController = false)
     }
 
-    private fun disconnectInternal(resumeHere: Boolean, notifyController: Boolean) {
+    private fun disconnectInternal(resumeHere: Boolean, notifyController: Boolean, keepOutput: Boolean = false) {
         val generation = ++routeGeneration
         val pauseFrame = sessionFrame(ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE)).copy(clientMs = generation)
         val prevSession = session
@@ -346,6 +355,7 @@ class DesktopConnectPlayback(
             prevJob?.cancel()
         }
 
+        if (keepOutput) return
         if (resumeHere && wasActive) DesktopConnectController.onDisconnected()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             teardownLocal(false)
@@ -545,6 +555,7 @@ class DesktopConnectPlayback(
                 }
             }
             ConnectProtocol.FRAME_WELCOME -> {
+                canReturnOutput = frame.canReturnOutput
                 val now = System.currentTimeMillis()
                 if (frame.serverMs > 0L) clockOffsetMs = frame.serverMs - now
                 currentSessionId = frame.sessionId ?: frame.state?.sessionId
@@ -602,11 +613,12 @@ class DesktopConnectPlayback(
 
         val pcHasTrack = frame.state?.track != null
         when {
-            wasPlayingLocal && player != null && localIdx in 0 until player.mediaItemCount -> {
+            !isReconnect && (wasPlayingLocal || frame.controlsPeer) && player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Spotify-Connect handoff: phone was playing -> transfer playback & queue to PC.
-                sendQueueLoad(player, localIdx, localPos, play = true)
+                sendQueueLoad(player, localIdx, localPos, play = wasPlayingLocal)
             }
             pcHasTrack -> {
+                if (!isReconnect && frame.controlsPeer) sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_CLAIM_OUTPUT))
                 // PC is already active (playing or paused) -> adopt PC's queue & mirror it on phone!
                 val s = frame.state!!
                 wantsPlay = s.isPlaying
@@ -619,6 +631,7 @@ class DesktopConnectPlayback(
                 // Phone was paused with a loaded track and PC was empty -> mirror it onto PC paused.
                 sendQueueLoad(player, localIdx, localPos, play = false)
             }
+            !isReconnect && frame.controlsPeer -> sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_CLAIM_OUTPUT))
         }
 
         sink?.onRemoteRouteChanged()
@@ -776,6 +789,15 @@ class DesktopConnectPlayback(
     }
 
     internal fun requestSync() = sendControl(ConnectClientFrame.sync())
+
+    fun selectLocalOutput() {
+        if (session == null) { say("Reconnect to the PC or disconnect in Cross Control settings."); return }
+        if (!canReturnOutput) {
+            say("Enable Cross Control on both updated devices to move playback here.")
+            return
+        }
+        sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_PLAY_ON_CONTROLLER))
+    }
 
     private fun sendControl(frame: ConnectClientFrame) {
         val socket = session ?: return
