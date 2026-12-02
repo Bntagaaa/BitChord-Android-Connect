@@ -153,9 +153,9 @@ fun DesktopConnectScreen(
         }
 
         val receiver by com.music.bitchord.playback.connect.AndroidConnectHost.state.collectAsStateWithLifecycle()
-        if (receiver.connectedClientsCount > 0) {
-            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectControllers() }) {
-                Text("Disconnect connected controllers (${receiver.connectedClientsCount})")
+        receiver.controllerNames.forEach { (sessionId, name) ->
+            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectController(sessionId) }) {
+                Text("Disconnect $name")
             }
         }
         if (state.connected || DesktopConnectController.remoteOutputSelected) {

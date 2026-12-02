@@ -800,7 +800,10 @@ class DesktopConnectPlayback(
     }
 
     private fun sendControl(frame: ConnectClientFrame) {
-        val socket = session ?: return
+        val socket = session ?: run {
+            if (frame.type == ConnectProtocol.FRAME_CONTROL) DesktopConnectController.onCommandError()
+            return
+        }
         scope.launch(Dispatchers.IO) {
             sendRaw(socket, frame)
         }

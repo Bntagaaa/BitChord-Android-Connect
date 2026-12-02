@@ -121,11 +121,12 @@ object AndroidConnectHost {
         val deviceName: String = "",
         val pin: String = "",
         val connectedClientsCount: Int = 0,
+        val controllerNames: Map<String, String> = emptyMap(),
     )
 
     private class ActiveSession(
         val returnDeviceId: String?,
-        var mayTakeOutput: Boolean = false,
+        val handoff: com.music.bitchord.data.connect.IncomingOutputHandoff = com.music.bitchord.data.connect.IncomingOutputHandoff(),
         val sessionId: String,
         val sessionEpoch: Long,
         val clientId: String,
@@ -270,11 +271,12 @@ object AndroidConnectHost {
         }
         startPlayback = null
         playerProvider = null
-        _state.update { it.copy(running = false, connectedClientsCount = 0) }
+        _state.update { it.copy(running = false, connectedClientsCount = 0, controllerNames = emptyMap()) }
     }
 
-    fun disconnectControllers() {
-        for (entry in sessions.values.toList()) scope.launch {
+    fun disconnectController(sessionId: String) {
+        val entry = sessions[sessionId] ?: return
+        scope.launch {
             entry.session.close(CloseReason(CloseReason.Codes.NORMAL, "settings_disconnect"))
         }
     }
@@ -482,17 +484,17 @@ object AndroidConnectHost {
                         }
                     }
                     sessions[sessionId] = active
-                    _state.update { it.copy(connectedClientsCount = sessions.size) }
+                    _state.update { it.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
                     CrossControlLog.record(
                         CrossControlLog.CAT_CONNECTION,
                         "Inbound connection established from ${client.clientName}",
                         sessionId = sessionId,
                     )
                     try {
-                        active.mayTakeOutput = active.returnDeviceId != null && DesktopConnectController.state.value.connectedDeviceId == active.returnDeviceId
+                        active.handoff.begin(active.returnDeviceId != null && DesktopConnectController.state.value.connectedDeviceId == active.returnDeviceId)
                         val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch).copy(
                             canReturnOutput = active.returnDeviceId != null,
-                            controlsPeer = active.mayTakeOutput,
+                            controlsPeer = active.handoff.pending,
                         )
                         sendFrame(active, welcome)
 
@@ -510,7 +512,7 @@ object AndroidConnectHost {
                         Log.d(TAG, "ws session ended: ${e.message}")
                     } finally {
                         if (sessions.remove(sessionId, active)) {
-                            _state.update { it.copy(connectedClientsCount = sessions.size) }
+                            _state.update { it.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
                             CrossControlLog.record(
                                 CrossControlLog.CAT_SESSION,
                                 "Inbound session closed for ${client.clientName}",
@@ -610,14 +612,9 @@ object AndroidConnectHost {
                     }
                     return
                 }
-                if (DesktopConnectController.state.value.connected &&
-                    !(active.mayTakeOutput && message.action in setOf(ConnectProtocol.ACTION_LOAD_QUEUE, ConnectProtocol.ACTION_CLAIM_OUTPUT))
-                ) {
+                if (!active.handoff.accepts(message.action, DesktopConnectController.remoteOutputSelected)) {
                     sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "owner_changed", commandId = message.commandId))
                     return
-                }
-                if (message.action == ConnectProtocol.ACTION_LOAD_QUEUE || message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
-                    active.mayTakeOutput = false
                 }
                 if (message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
                     kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.takeLocalOwnership() }
@@ -806,7 +803,7 @@ object AndroidConnectHost {
                     runCatching { active.session.send(Frame.Text(encoded)) }
                         .onFailure {
                             sessions.remove(active.sessionId)
-                            _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
+                            _state.update { s -> s.copy(connectedClientsCount = sessions.size, controllerNames = sessions.values.associate { it.sessionId to it.clientName }) }
                         }
                 }
             }

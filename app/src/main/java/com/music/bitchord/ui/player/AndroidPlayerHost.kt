@@ -37,6 +37,7 @@ import com.music.bitchord.ui.components.backdrop.backdrops.snapshotBackdropSourc
 import com.music.bitchord.ui.components.isGlassSupported
 import com.music.bitchord.ui.components.menuBackdropFrost
 import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import java.util.Locale
@@ -200,8 +202,16 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // watch picks the queue up from where the phone's player is.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (DesktopConnectController.remoteOutputSelected) {
-            showMessage("Select this phone as the speaker before switching to the watch.")
             DesktopConnectController.selectLocalOutput()
+            scope.launch(Dispatchers.Main) {
+                val moved = kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                    DesktopConnectController.state.first {
+                        !DesktopConnectController.remoteOutputSelected &&
+                            com.music.bitchord.playback.connect.AndroidConnectHost.state.value.connectedClientsCount > 0
+                    }
+                }
+                if (moved != null) WearBridge.selectWatchOutput()
+            }
             return
         }
         WearBridge.selectWatchOutput()
