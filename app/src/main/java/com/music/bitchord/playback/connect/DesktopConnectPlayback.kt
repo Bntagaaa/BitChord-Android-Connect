@@ -184,7 +184,7 @@ class DesktopConnectPlayback(
                     request = {
                         header(HttpHeaders.Authorization, "Bearer ${device.token}")
                         val receiver = AndroidConnectHost.state.value
-                        if (device.pairedClientId == null && receiver.running) {
+                        if (receiver.running && receiver.deviceId.isNotBlank() && receiver.port in 1..65535) {
                             header("X-BitChord-Receiver-Id", receiver.deviceId)
                             header("X-BitChord-Receiver-Port", receiver.port.toString())
                         }

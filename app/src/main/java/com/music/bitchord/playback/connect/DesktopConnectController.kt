@@ -653,8 +653,13 @@ object DesktopConnectController {
     internal fun returnDevice(clientId: String, advertised: String?, reverse: Boolean, address: String): String? =
         synchronized(lock) {
             savedDevices.values.firstOrNull {
-                if (reverse) it.deviceId == clientId else it.deviceId == advertised &&
-                    (it.pairedClientId == clientId || (it.pairedClientId == null && it.host == address))
+                if (reverse) {
+                    it.deviceId == clientId
+                } else if (advertised != null) {
+                    it.deviceId == advertised && (it.pairedClientId == clientId || it.pairedClientId == null)
+                } else {
+                    it.pairedClientId == clientId
+                }
             }?.deviceId
         }
 
@@ -662,9 +667,14 @@ object DesktopConnectController {
         if (id.isBlank() || id.length > 128 || port !in 1..65535) return
         synchronized(lock) {
             val existing = savedDevices[id]
-            if (existing != null && existing.pairedClientId != clientId) return
-            val route = SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
-            if (existing?.copy(lastConnectedMs = 0L) == route) return
+            val route = if (existing != null && existing.pairedClientId == null) {
+                existing.copy(name = name.ifBlank { existing.name }, host = host, port = port)
+            } else if (existing != null && existing.pairedClientId != clientId) {
+                return
+            } else {
+                SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
+            }
+            if (existing?.copy(lastConnectedMs = 0L) == route.copy(lastConnectedMs = 0L)) return
             savedDevices[id] = route
             persistSavedDevicesLocked()
         }
