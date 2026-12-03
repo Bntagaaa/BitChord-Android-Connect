@@ -32,6 +32,8 @@ object ConnectProtocol {
     const val DISCOVERY_ANNOUNCE = "announce"
 
     // Server -> Client frame types
+    const val ACTION_PLAY_ON_CONTROLLER = "play_on_controller"
+    const val ACTION_CLAIM_OUTPUT = "claim_output"
     const val FRAME_WELCOME = "welcome"
     const val FRAME_STATE = "state"
     const val FRAME_QUEUE = "queue"
@@ -247,6 +249,8 @@ data class ConnectServerFrame(
     val sessionEpoch: Long = 0L,
     val protocolVersion: Int = ConnectProtocol.VERSION,
     val commandId: String? = null,
+    val canReturnOutput: Boolean = false,
+    val controlsPeer: Boolean = false,
 )
 
 @Serializable
@@ -445,3 +449,18 @@ fun canRestoreRemoteOutput(
     locallyBusy: Boolean, hasIncomingController: Boolean,
 ): Boolean = !savedOutputId.isNullOrBlank() && autoReconnect && !locallyBusy && !hasIncomingController &&
     (connectionState == CrossControlConnectionState.DISCONNECTED || connectionState == CrossControlConnectionState.FAILED)
+
+/** An old inbound socket can overlap a new controller socket during an output move. */
+class IncomingOutputHandoff {
+    var pending: Boolean = false
+        private set
+
+    fun begin(controlsConnectingPeer: Boolean) { pending = controlsConnectingPeer }
+
+    fun accepts(action: String?, controllingRemote: Boolean): Boolean {
+        val transfer = action == ConnectProtocol.ACTION_LOAD_QUEUE || action == ConnectProtocol.ACTION_CLAIM_OUTPUT
+        if (controllingRemote && !(pending && transfer)) return false
+        if (transfer) pending = false
+        return true
+    }
+}

@@ -162,14 +162,26 @@ object DesktopConnectController {
     }
 
     fun onForeground() {
-        AndroidConnectHost.checkListener()
         val target = playback ?: return
-        if (_state.value.connected) {
-            target.requestSync()
-            return
+        scope.launch(Dispatchers.Main) {
+            if (playback !== target) return@launch
+            try {
+                AndroidConnectHost.checkListener()
+                if (_state.value.connected) {
+                    target.requestSync()
+                } else {
+                    probeSavedDevices()
+                    restoreOutput()
+                }
+            } catch (error: RuntimeException) {
+                reportStartupFailure(error)
+            }
         }
-        probeSavedDevices()
-        restoreOutput()
+    }
+
+    internal fun reportStartupFailure(error: RuntimeException) {
+        Log.w(TAG, "Cross Control initialization failed", error)
+        _state.update { it.copy(error = "Cross Control could not start. Reopen the app to retry.") }
     }
 
     private fun restoreOutput(reachableId: String? = null) {
@@ -228,9 +240,14 @@ object DesktopConnectController {
             started = true
         }
         val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
-        })
+        try {
+            manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+            })
+        } catch (error: RuntimeException) {
+            // Device policy or callback limits can prevent registration. Periodic probes still work.
+            Log.w(TAG, "Network callback unavailable; using periodic discovery", error)
+        }
         scope.launch {
             while (isActive) {
                 if (playback != null && !_state.value.connected) probeSavedDevices()
@@ -548,6 +565,9 @@ object DesktopConnectController {
         pairAndConnect(parsed.host, port, pin)
     }
 
+    val remoteOutputSelected: Boolean get() = playback?.active == true
+    internal val explicitlyDisconnected: Boolean get() = manualDisconnect
+
     internal fun takeLocalOwnership() {
         if (_state.value.run { connected || connecting } || playback?.active == true) {
             disconnect(resumeHere = false)
@@ -555,6 +575,8 @@ object DesktopConnectController {
             rememberOutput(null)
         }
     }
+
+    fun selectLocalOutput() { playback?.selectLocalOutput() }
 
     fun disconnect(resumeHere: Boolean) {
         manualDisconnect = true
@@ -622,13 +644,37 @@ object DesktopConnectController {
         }?.let { AndroidPairedPeer(it.deviceId, it.name, "pc", token) }
     }
 
+    internal fun peerDisconnected() {
+        manualDisconnect = true
+        rememberOutput(null)
+        reconnectJob?.cancel()
+    }
+
+    internal fun returnDevice(clientId: String, advertised: String?, reverse: Boolean, address: String): String? =
+        synchronized(lock) {
+            savedDevices.values.firstOrNull {
+                if (reverse) {
+                    it.deviceId == clientId
+                } else if (advertised != null) {
+                    it.deviceId == advertised && (it.pairedClientId == clientId || it.pairedClientId == null)
+                } else {
+                    it.pairedClientId == clientId
+                }
+            }?.deviceId
+        }
+
     internal fun rememberReturnRoute(clientId: String, id: String, name: String, host: String, port: Int, token: String) {
         if (id.isBlank() || id.length > 128 || port !in 1..65535) return
         synchronized(lock) {
             val existing = savedDevices[id]
-            if (existing != null && existing.pairedClientId != clientId) return
-            val route = SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
-            if (existing?.copy(lastConnectedMs = 0L) == route) return
+            val route = if (existing != null && existing.pairedClientId == null) {
+                existing.copy(name = name.ifBlank { existing.name }, host = host, port = port)
+            } else if (existing != null && existing.pairedClientId != clientId) {
+                return
+            } else {
+                SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
+            }
+            if (existing?.copy(lastConnectedMs = 0L) == route.copy(lastConnectedMs = 0L)) return
             savedDevices[id] = route
             persistSavedDevicesLocked()
         }

@@ -53,6 +53,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +71,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -114,6 +116,8 @@ object AndroidConnectHost {
     private const val MAX_HTTP_BODY_BYTES = 16_384
     private const val MAX_WS_FRAME_BYTES = 262_144L
 
+    data class ConnectedController(val sessionId: String, val deviceId: String?, val name: String)
+
     data class State(
         val running: Boolean = false,
         val port: Int = ConnectProtocol.DEFAULT_PORT,
@@ -121,9 +125,12 @@ object AndroidConnectHost {
         val deviceName: String = "",
         val pin: String = "",
         val connectedClientsCount: Int = 0,
+        val controllers: List<ConnectedController> = emptyList(),
     )
 
     private class ActiveSession(
+        val returnDeviceId: String?,
+        val handoff: com.music.bitchord.data.connect.IncomingOutputHandoff = com.music.bitchord.data.connect.IncomingOutputHandoff(),
         val sessionId: String,
         val sessionEpoch: Long,
         val clientId: String,
@@ -268,7 +275,16 @@ object AndroidConnectHost {
         }
         startPlayback = null
         playerProvider = null
-        _state.update { it.copy(running = false, connectedClientsCount = 0) }
+        _state.update { it.copy(running = false, connectedClientsCount = 0, controllers = emptyList()) }
+    }
+
+    private fun connectedControllers() = sessions.values.map { ConnectedController(it.sessionId, it.returnDeviceId, it.clientName) }
+
+    fun disconnectController(sessionId: String) {
+        val entry = sessions[sessionId] ?: return
+        scope.launch {
+            entry.session.close(CloseReason(CloseReason.Codes.NORMAL, "settings_disconnect"))
+        }
     }
 
     fun respondToPairRequest(requestId: String, allow: Boolean) {
@@ -317,10 +333,17 @@ object AndroidConnectHost {
         }
     }
 
-    private fun startKtorServer(
+    private suspend fun startKtorServer(
         port: Int,
     ): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
-        fun create(bindPort: Int) = embeddedServer(CIO, host = "0.0.0.0", port = bindPort) {
+        // CIO also reports bind failures from its background server job. Keep that job
+        // in a supervised scope so startSuspend can handle a collision without killing Android.
+        val reportServerFailure = CoroutineExceptionHandler { _, error ->
+            if (error !is BindException) Log.e(TAG, "Cross Control listener failed", error)
+        }
+        fun create(bindPort: Int) = scope.embeddedServer(
+            CIO, host = "0.0.0.0", port = bindPort, parentCoroutineContext = reportServerFailure,
+        ) {
             install(WebSockets) {
                 pingPeriodMillis = 15_000L
                 timeoutMillis = 30_000L
@@ -452,6 +475,7 @@ object AndroidConnectHost {
                     val sessionId = UUID.randomUUID().toString()
                     val epoch = sessionEpochCounter.incrementAndGet()
                     val active = ActiveSession(
+                        returnDeviceId = DesktopConnectController.returnDevice(client.clientId, receiverId, pairedClient == null, call.request.origin.remoteHost),
                         sessionId = sessionId,
                         sessionEpoch = epoch,
                         clientId = client.clientId,
@@ -473,14 +497,18 @@ object AndroidConnectHost {
                         }
                     }
                     sessions[sessionId] = active
-                    _state.update { it.copy(connectedClientsCount = sessions.size) }
+                    _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                     CrossControlLog.record(
                         CrossControlLog.CAT_CONNECTION,
                         "Inbound connection established from ${client.clientName}",
                         sessionId = sessionId,
                     )
                     try {
-                        val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch)
+                        active.handoff.begin(active.returnDeviceId != null && DesktopConnectController.state.value.connectedDeviceId == active.returnDeviceId)
+                        val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch).copy(
+                            canReturnOutput = active.returnDeviceId != null,
+                            controlsPeer = active.handoff.pending,
+                        )
                         sendFrame(active, welcome)
 
                         for (frame in incoming) {
@@ -497,7 +525,7 @@ object AndroidConnectHost {
                         Log.d(TAG, "ws session ended: ${e.message}")
                     } finally {
                         if (sessions.remove(sessionId, active)) {
-                            _state.update { it.copy(connectedClientsCount = sessions.size) }
+                            _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                             CrossControlLog.record(
                                 CrossControlLog.CAT_SESSION,
                                 "Inbound session closed for ${client.clientName}",
@@ -509,15 +537,24 @@ object AndroidConnectHost {
             }
         }
 
-        val engine = try {
-            create(port).also { it.start(wait = false) }
-        } catch (_: Exception) {
-            create(0).also { it.start(wait = false) }
+        suspend fun bind(bindPort: Int): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
+            val listener = create(bindPort)
+            try {
+                listener.startSuspend(wait = false)
+                return listener to listener.engine.resolvedConnectors().single().port
+            } catch (error: Exception) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { listener.stopSuspend(gracePeriodMillis = 0L, timeoutMillis = 500L) }
+                }
+                throw error
+            }
         }
-        val actualPort = runCatching {
-            kotlinx.coroutines.runBlocking { engine.engine.resolvedConnectors().firstOrNull()?.port }
-        }.getOrNull() ?: port
-        return engine to actualPort
+        return try {
+            bind(port)
+        } catch (_: BindException) {
+            Log.i(TAG, "Cross Control port $port already in use; requesting an available port")
+            bind(0)
+        }
     }
 
     private suspend fun snapshotWelcomeFrame(sessionId: String, epoch: Long): ConnectServerFrame =
@@ -588,6 +625,23 @@ object AndroidConnectHost {
             }
             ConnectProtocol.FRAME_CONTROL -> {
                 if (!active.markCommandSeen(message.commandId)) return
+                if (message.action == ConnectProtocol.ACTION_PLAY_ON_CONTROLLER) {
+                    val peer = active.returnDeviceId
+                    if (peer == null) {
+                        sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "no_return_route", commandId = message.commandId))
+                    } else {
+                        kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.connect(peer) }
+                    }
+                    return
+                }
+                if (!active.handoff.accepts(message.action, DesktopConnectController.remoteOutputSelected)) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "owner_changed", commandId = message.commandId))
+                    return
+                }
+                if (message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.takeLocalOwnership() }
+                    return
+                }
                 val accepted = kotlinx.coroutines.withContext(Dispatchers.Main) {
                     val player = playerProvider?.invoke() ?: return@withContext false
                     handleControlMain(message)
@@ -771,7 +825,7 @@ object AndroidConnectHost {
                     runCatching { active.session.send(Frame.Text(encoded)) }
                         .onFailure {
                             sessions.remove(active.sessionId)
-                            _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
+                            _state.update { s -> s.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                         }
                 }
             }

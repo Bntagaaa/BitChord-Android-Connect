@@ -37,6 +37,7 @@ import com.music.bitchord.ui.components.backdrop.backdrops.snapshotBackdropSourc
 import com.music.bitchord.ui.components.isGlassSupported
 import com.music.bitchord.ui.components.menuBackdropFrost
 import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import java.util.Locale
@@ -182,7 +184,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // Picking an output of this phone is picking this phone: the receiver
         // is let go of, and the music carries on here if it was playing.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = true)
-        if (DesktopConnectController.state.value.connected) DesktopConnectController.disconnect(resumeHere = true)
+        if (DesktopConnectController.remoteOutputSelected) DesktopConnectController.selectLocalOutput()
         AudioRouting.select(id)
         WearBridge.leaveWatchOutput()
     }
@@ -199,7 +201,19 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // One speaker at a time: a receiver lets go first, quietly, and the
         // watch picks the queue up from where the phone's player is.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
-        if (DesktopConnectController.state.value.connected) DesktopConnectController.disconnect(resumeHere = false)
+        if (DesktopConnectController.remoteOutputSelected) {
+            DesktopConnectController.selectLocalOutput()
+            scope.launch(Dispatchers.Main) {
+                val moved = kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                    DesktopConnectController.state.first {
+                        !DesktopConnectController.remoteOutputSelected &&
+                            com.music.bitchord.playback.connect.AndroidConnectHost.state.value.connectedClientsCount > 0
+                    }
+                }
+                if (moved != null) WearBridge.selectWatchOutput()
+            }
+            return
+        }
         WearBridge.selectWatchOutput()
     }
 
@@ -260,15 +274,15 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
     override val desktopConnectState: StateFlow<DesktopConnectUi> by lazy {
         DesktopConnectController.ensureStarted(app)
-        DesktopConnectController.state
-            .map {
+        combine(DesktopConnectController.state, com.music.bitchord.playback.connect.AndroidConnectHost.state) { route, receiver ->
                 DesktopConnectUi(
                     supported = true,
-                    peers = it.devices.filter { device -> device.paired }.map { device ->
-                        DesktopPeerUi(device.id, device.name, device.connected)
+                    peers = route.devices.filter { device -> device.paired }.map { device ->
+                        val controlsPhone = receiver.controllers.any { it.deviceId == device.id }
+                        DesktopPeerUi(device.id, if (controlsPhone) "${device.name} · Controlling this phone" else device.name, device.connected)
                     },
-                    connectedName = it.connectedName,
-                    connecting = it.connecting || it.pairing,
+                    connectedName = route.connectedName,
+                    connecting = route.connecting || route.pairing,
                 )
             }
             .stateIn(scope, SharingStarted.Eagerly, DesktopConnectUi(supported = true))

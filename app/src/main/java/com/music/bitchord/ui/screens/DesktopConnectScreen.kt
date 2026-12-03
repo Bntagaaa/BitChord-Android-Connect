@@ -152,7 +152,13 @@ fun DesktopConnectScreen(
             Spacer(Modifier.height(14.dp))
         }
 
-        if (state.connected) {
+        val receiver by com.music.bitchord.playback.connect.AndroidConnectHost.state.collectAsStateWithLifecycle()
+        receiver.controllers.forEach { peer ->
+            TextButton(onClick = { com.music.bitchord.playback.connect.AndroidConnectHost.disconnectController(peer.sessionId) }) {
+                Text("Disconnect ${peer.name}")
+            }
+        }
+        if (state.connected || DesktopConnectController.remoteOutputSelected) {
             SettingsGroup(
                 header = "Active speaker",
                 footer = "Audio plays directly on your PC. Controls, queue, progress, and hardware volume buttons on this phone stay synced.",
@@ -173,7 +179,7 @@ fun DesktopConnectScreen(
                 RowDivider()
                 SettingsRow(
                     icon = Icons.Rounded.PhoneAndroid,
-                    title = "Switch playback back to phone",
+                    title = "Disconnect and play on this phone",
                     subtitle = "Pause PC and continue listening here at the current position",
                     onClick = { DesktopConnectController.disconnect(resumeHere = true) },
                 )
@@ -203,6 +209,7 @@ fun DesktopConnectScreen(
                         device.connectionState.isInProgress -> device.connectionState.statusLabel()
                         device.connectionState == CrossControlConnectionState.FAILED -> "Connection failed · ${device.host}"
                         device.connected -> "Connected · ${device.host}"
+                        receiver.controllers.any { it.deviceId == device.id } -> "Connected · Controlling this phone"
                         device.paired && device.online -> "${device.host} · Paired"
                         device.paired -> "${device.host}:${device.port} · Disconnected"
                         else -> "${device.host} · Tap to pair with PIN"
