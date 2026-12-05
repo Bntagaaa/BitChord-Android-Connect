@@ -11,17 +11,22 @@ import android.os.Looper
 import android.util.Log
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.auth.EncryptedPrefs
 import com.music.bitchord.data.connect.ConnectApiError
 import com.music.bitchord.data.connect.ConnectClientFrame
+import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectHostInfo
-import com.music.bitchord.data.connect.ConnectPairRequest
-import com.music.bitchord.data.connect.ConnectPairResponse
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
+import com.music.bitchord.data.connect.ConnectSecureChannel
 import com.music.bitchord.data.connect.ConnectServerFrame
 import com.music.bitchord.data.connect.ConnectTrack
+import com.music.bitchord.data.connect.ConnectV2AuthRequest
+import com.music.bitchord.data.connect.ConnectV2AuthResponse
+import com.music.bitchord.data.connect.IncomingOutputHandoff
+import com.music.bitchord.data.connect.PairingGuard
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.fromWireRepeat
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.isLocalOnlySong
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toAndroidSong
@@ -32,24 +37,21 @@ import com.music.bitchord.playback.toSong
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.origin
-import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
-import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
-import io.ktor.websocket.Frame
 import io.ktor.websocket.close
-import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -63,8 +65,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -73,21 +74,24 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 @Serializable
-internal data class AndroidPairedPeer(
+data class AndroidPairedPeer(
     val clientId: String,
     val clientName: String,
     val platform: String = "pc",
     val token: String,
     val pairedAtMs: Long = System.currentTimeMillis(),
-)
+    val identityFingerprint: String = "",
+    val protocolVersion: Int = 1,
+) {
+    val requiresRepair: Boolean
+        get() = protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION || identityFingerprint.isBlank()
+}
 
 internal data class AndroidPendingPairRequest(
     val requestId: String,
@@ -96,39 +100,64 @@ internal data class AndroidPendingPairRequest(
     val platform: String,
     val remoteAddress: String,
     val requestedAtMs: Long = System.currentTimeMillis(),
+    val clientFingerprint: String = "",
 )
 
 /**
  * Embedded HTTP + WebSocket Connect receiver on Android so BitChord Desktop can discover,
- * pair (1-tap Allow/Decline or PIN), and remotely control playback on the phone.
+ * pair (1-tap Allow/Decline or PIN), and remotely control playback on the phone over
+ * Protocol v2's application-layer encrypted channel.
  */
 object AndroidConnectHost {
     private const val TAG = "BitChordAndroidConnect"
     private const val PREFS_NAME = "bitchord_android_connect_server"
+    private const val PREFS_SECURE_NAME = "bitchord_android_connect_server_secure"
+    private const val KEY_ENABLED = "host_enabled"
+    private const val KEY_AUTO_ROTATE_PIN = "auto_rotate_pin"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_PIN = "pairing_pin"
     private const val KEY_PAIRED_CLIENTS = "paired_clients_v1"
+    private const val KEY_IDENTITY = "identity_v2"
     private const val HEARTBEAT_MS = 3_000L
     private const val PAIR_PROMPT_TIMEOUT_MS = 30_000L
-    private const val MAX_HTTP_BODY_BYTES = 16_384
     private const val MAX_WS_FRAME_BYTES = 262_144L
 
     data class State(
+        val enabled: Boolean = true,
+        val autoRotatePin: Boolean = true,
         val running: Boolean = false,
         val port: Int = ConnectProtocol.DEFAULT_PORT,
         val deviceId: String = "",
         val deviceName: String = "",
         val pin: String = "",
+        val identityFingerprint: String = "",
+        val shortFingerprint: String = "",
+        val pairedClients: List<AndroidPairedPeer> = emptyList(),
         val connectedClientsCount: Int = 0,
     )
 
     private class ActiveSession(
         val sessionId: String,
+        val sessionEpoch: Long,
         val clientId: String,
         val clientName: String,
-        val session: DefaultWebSocketServerSession,
-        val sendMutex: Mutex = Mutex(),
-    )
+        val returnDeviceId: String?,
+        val secureSession: ConnectSecureChannel.SecureSession,
+        val handoff: IncomingOutputHandoff = IncomingOutputHandoff(),
+        private val recentCommandIds: LinkedHashSet<String> = LinkedHashSet(),
+    ) {
+        fun markCommandSeen(commandId: String?): Boolean {
+            if (commandId.isNullOrBlank()) return true
+            synchronized(recentCommandIds) {
+                if (!recentCommandIds.add(commandId)) return false
+                if (recentCommandIds.size > 64) {
+                    val first = recentCommandIds.firstOrNull()
+                    if (first != null) recentCommandIds.remove(first)
+                }
+                return true
+            }
+        }
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -136,15 +165,19 @@ object AndroidConnectHost {
         isLenient = true
     }
 
-    private val random = SecureRandom()
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pairedLock = Any()
     private val paired = LinkedHashMap<String, AndroidPairedPeer>()
     private val sessions = ConcurrentHashMap<String, ActiveSession>()
     private val pendingApprovals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pairingGuard = PairingGuard(onGlobalLockout = {
+        Log.w(TAG, "Global pairing failure threshold reached; rotating PIN")
+        rotatePin()
+    })
     private val stateSeq = AtomicLong(0L)
     private val queueSeq = AtomicLong(0L)
+    private val sessionEpochCounter = AtomicLong(0L)
 
     @Volatile private var appContext: Context? = null
     @Volatile private var prefs: SharedPreferences? = null
@@ -158,6 +191,9 @@ object AndroidConnectHost {
     @Volatile private var deviceId: String = ""
     @Volatile private var deviceName: String = "Android Phone"
     @Volatile private var currentPin: String = ""
+    @Volatile private var hostEnabled: Boolean = true
+    @Volatile private var autoRotatePinEnabled: Boolean = true
+    @Volatile private var cachedIdentity: ConnectCrypto.IdentityKeyPair? = null
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -168,40 +204,130 @@ object AndroidConnectHost {
     fun currentPort(): Int = boundPort
 
     @Synchronized
+    internal fun ensureIdentity(context: Context): ConnectCrypto.IdentityKeyPair {
+        ensurePrefs(context.applicationContext)
+        return loadOrCreateIdentity()
+    }
+
+    @Synchronized
+    private fun ensurePrefs(app: Context) {
+        if (prefs != null) return
+        val store = EncryptedPrefs.open(app, PREFS_SECURE_NAME, PREFS_NAME)
+        prefs = store
+        hostEnabled = store.getBoolean(KEY_ENABLED, true)
+        autoRotatePinEnabled = store.getBoolean(KEY_AUTO_ROTATE_PIN, true)
+        deviceId = loadOrCreateDeviceId()
+        deviceName = deviceDisplayName()
+        currentPin = loadOrCreatePin()
+        val id = loadOrCreateIdentity()
+        loadPairedClients()
+        _state.update {
+            it.copy(
+                enabled = hostEnabled,
+                autoRotatePin = autoRotatePinEnabled,
+                deviceId = deviceId,
+                deviceName = deviceName,
+                pin = currentPin,
+                identityFingerprint = id.fingerprint,
+                shortFingerprint = id.shortFingerprint(),
+                pairedClients = synchronized(pairedLock) { paired.values.toList() },
+            )
+        }
+    }
+
+    @Synchronized
     fun start(context: Context, player: () -> ExoPlayer?) {
         val app = context.applicationContext
         appContext = app
         playerProvider = player
-        if (prefs == null) {
-            prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            deviceId = loadOrCreateDeviceId()
-            deviceName = deviceDisplayName()
-            currentPin = loadOrCreatePin()
-            loadPairedClients()
-        }
+        ensurePrefs(app)
+        if (!hostEnabled) return
         if (server != null) return
+        startListenerInternal(app)
+    }
 
+    private fun startListenerInternal(app: Context) {
+        val identity = loadOrCreateIdentity()
         scope.launch {
             runCatching {
-                val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT)
+                val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT, identity)
                 server = engine
                 boundPort = actualPort
-                registerNsd(app, actualPort)
-                startUdpListener()
+                registerNsd(app, actualPort, identity.fingerprint)
+                startUdpListener(identity.fingerprint)
                 startHeartbeat()
                 _state.update {
                     it.copy(
+                        enabled = hostEnabled,
+                        autoRotatePin = autoRotatePinEnabled,
                         running = true,
                         port = actualPort,
                         deviceId = deviceId,
                         deviceName = deviceName,
                         pin = currentPin,
+                        identityFingerprint = identity.fingerprint,
+                        shortFingerprint = identity.shortFingerprint(),
+                        pairedClients = synchronized(pairedLock) { paired.values.toList() },
                     )
                 }
                 Log.i(TAG, "AndroidConnectHost listening on :$actualPort")
             }.onFailure { err ->
                 Log.w(TAG, "Failed to start AndroidConnectHost", err)
             }
+        }
+    }
+
+    @Synchronized
+    fun setEnabled(enabled: Boolean) {
+        hostEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_ENABLED, enabled)?.apply()
+        _state.update { it.copy(enabled = enabled) }
+        if (enabled) {
+            val app = appContext
+            if (app != null && server == null) {
+                startListenerInternal(app)
+            }
+        } else {
+            stop()
+        }
+    }
+
+    @Synchronized
+    fun setAutoRotatePin(enabled: Boolean) {
+        autoRotatePinEnabled = enabled
+        prefs?.edit()?.putBoolean(KEY_AUTO_ROTATE_PIN, enabled)?.apply()
+        _state.update { it.copy(autoRotatePin = enabled) }
+    }
+
+    @Synchronized
+    fun rotatePin(): String {
+        val next = ConnectCrypto.generatePin(ConnectProtocol.MIN_PIN_LENGTH)
+        currentPin = next
+        prefs?.edit()?.putString(KEY_PIN, next)?.apply()
+        _state.update { it.copy(pin = next) }
+        return next
+    }
+
+    fun revokeClient(clientId: String) {
+        val updated = synchronized(pairedLock) {
+            if (paired.remove(clientId) == null) return
+            savePairedClientsLocked()
+            paired.values.toList()
+        }
+        val toClose = sessions.values.filter { it.clientId == clientId }
+        toClose.forEach { entry ->
+            sessions.remove(entry.sessionId)
+            scope.launch {
+                runCatching {
+                    entry.secureSession.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "revoked"))
+                }
+            }
+        }
+        _state.update {
+            it.copy(
+                pairedClients = updated,
+                connectedClientsCount = sessions.size,
+            )
         }
     }
 
@@ -218,7 +344,7 @@ object AndroidConnectHost {
         sessions.clear()
         active.forEach { entry ->
             scope.launch {
-                runCatching { entry.session.close(CloseReason(CloseReason.Codes.GOING_AWAY, "server_stopped")) }
+                runCatching { entry.secureSession.close(CloseReason(CloseReason.Codes.GOING_AWAY, "server_stopped")) }
             }
         }
         val running = server
@@ -277,7 +403,14 @@ object AndroidConnectHost {
 
     private fun startKtorServer(
         port: Int,
+        identity: ConnectCrypto.IdentityKeyPair,
     ): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
+        fun isOriginAndHostValid(call: ApplicationCall): Boolean {
+            if (ConnectCrypto.isOriginRejected(call.request.headers[HttpHeaders.Origin])) return false
+            if (!ConnectCrypto.isAllowedHostHeader(call.request.headers[HttpHeaders.Host])) return false
+            return true
+        }
+
         fun create(bindPort: Int) = embeddedServer(CIO, host = "0.0.0.0", port = bindPort) {
             install(WebSockets) {
                 pingPeriodMillis = 15_000L
@@ -287,143 +420,197 @@ object AndroidConnectHost {
             }
             routing {
                 get("/connect/info") {
-                    val playback = kotlinx.coroutines.withContext(Dispatchers.Main) { snapshotPlaybackState(System.currentTimeMillis()) }
+                    if (!isOriginAndHostValid(call)) {
+                        call.respondText(
+                            json.encodeToString(ConnectApiError("forbidden_origin", "Request origin or host is not allowed.")),
+                            ContentType.Application.Json,
+                            HttpStatusCode.Forbidden,
+                        )
+                        return@get
+                    }
+                    // Minimize unauthenticated info: never expose playback state or paired client count.
                     val info = ConnectHostInfo(
-                        isPlaying = playback.isPlaying,
-                        activeTrackTitle = playback.track?.title,
                         protocolVersion = ConnectProtocol.VERSION,
                         deviceId = deviceId,
                         deviceName = deviceName,
                         platform = "android",
                         port = boundPort,
-                        pairedClientsCount = synchronized(pairedLock) { paired.size },
+                        identityFingerprint = identity.fingerprint,
+                        pairModes = listOf(ConnectProtocol.PAIR_MODE_PIN, ConnectProtocol.PAIR_MODE_PROMPT),
                     )
                     call.respondText(json.encodeToString(info), ContentType.Application.Json, HttpStatusCode.OK)
                 }
 
                 post("/connect/pair") {
-                    val remoteHost = call.request.origin.remoteHost
-                    val bodyText = runCatching { call.receiveText() }.getOrNull().orEmpty()
-                    if (bodyText.length > MAX_HTTP_BODY_BYTES) {
+                    if (!isOriginAndHostValid(call)) {
                         call.respondText(
-                            json.encodeToString(ConnectApiError("payload_too_large", "Request body is too large.")),
+                            json.encodeToString(ConnectApiError("forbidden_origin", "Request origin or host is not allowed.")),
                             ContentType.Application.Json,
-                            HttpStatusCode.PayloadTooLarge,
+                            HttpStatusCode.Forbidden,
                         )
                         return@post
                     }
-                    val request = runCatching { json.decodeFromString<ConnectPairRequest>(bodyText) }.getOrNull()
-                    if (request == null || request.clientId.isBlank() || request.clientName.isBlank()) {
-                        call.respondText(
-                            json.encodeToString(ConnectApiError("invalid_request", "Missing clientId or clientName.")),
-                            ContentType.Application.Json,
-                            HttpStatusCode.BadRequest,
-                        )
-                        return@post
-                    }
-
-                    if (request.mode.equals(ConnectProtocol.PAIR_MODE_PROMPT, ignoreCase = true)) {
-                        val reqId = UUID.randomUUID().toString()
-                        val deferred = CompletableDeferred<Boolean>()
-                        pendingApprovals[reqId] = deferred
-                        _pendingPairRequest.value = AndroidPendingPairRequest(
-                            requestId = reqId,
-                            clientId = request.clientId.trim().take(128),
-                            clientName = request.clientName.trim().take(80),
-                            platform = request.platform.trim().take(32).ifBlank { "pc" },
-                            remoteAddress = remoteHost,
-                        )
-                        val approved = try {
-                            withTimeoutOrNull(PAIR_PROMPT_TIMEOUT_MS) { deferred.await() }
-                        } finally {
-                            pendingApprovals.remove(reqId)
-                            if (_pendingPairRequest.value?.requestId == reqId) {
-                                _pendingPairRequest.value = null
-                            }
-                        }
-                        if (approved == null) {
-                            call.respondText(
-                                json.encodeToString(ConnectApiError("pair_timeout", "Pairing request timed out.")),
-                                ContentType.Application.Json,
-                                HttpStatusCode.RequestTimeout,
-                            )
-                            return@post
-                        }
-                        if (!approved) {
-                            call.respondText(
-                                json.encodeToString(ConnectApiError("pair_declined", "Pairing request was declined on Phone.")),
-                                ContentType.Application.Json,
-                                HttpStatusCode.Forbidden,
-                            )
-                            return@post
-                        }
-                    } else {
-                        val submittedPin = request.pin.filter(Char::isDigit)
-                        if (!constantTimeEquals(submittedPin, currentPin)) {
-                            call.respondText(
-                                json.encodeToString(ConnectApiError("invalid_pin", "Incorrect pairing PIN.")),
-                                ContentType.Application.Json,
-                                HttpStatusCode.Unauthorized,
-                            )
-                            return@post
-                        }
-                    }
-
-                    val token = generateToken()
-                    val entry = AndroidPairedPeer(
-                        clientId = request.clientId.trim().take(128),
-                        clientName = request.clientName.trim().take(80),
-                        platform = request.platform.trim().take(32).ifBlank { "pc" },
-                        token = token,
+                    call.respondText(
+                        json.encodeToString(
+                            ConnectApiError(
+                                "protocol_incompatible",
+                                "BitChord Cross Control requires protocol v${ConnectProtocol.VERSION}. Update BitChord on both devices.",
+                            ),
+                        ),
+                        ContentType.Application.Json,
+                        HttpStatusCode.UpgradeRequired,
                     )
-                    synchronized(pairedLock) {
-                        paired[entry.clientId] = entry
-                        savePairedClientsLocked()
-                    }
-                    val response = ConnectPairResponse(
-                        token = token,
-                        deviceId = deviceId,
-                        deviceName = deviceName,
-                        protocolVersion = ConnectProtocol.VERSION,
-                    )
-                    call.respondText(json.encodeToString(response), ContentType.Application.Json, HttpStatusCode.OK)
                 }
 
                 webSocket("/connect/ws") {
-                    val authHeader = call.request.headers[HttpHeaders.Authorization].orEmpty()
-                    val bearer = authHeader.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
-                        ?.substringAfter(' ')
-                        ?.trim()
-                        .orEmpty()
-                    val pairedClient = authenticateToken(bearer)
-                    val client = pairedClient ?: DesktopConnectController.reverseClient(bearer)
-                    if (client == null) {
-                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "unauthorized"))
+                    close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "protocol_incompatible"))
+                }
+
+                webSocket(ConnectProtocol.WS_V2_PATH) {
+                    if (!isOriginAndHostValid(call)) {
+                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "forbidden_origin"))
                         return@webSocket
                     }
-                    val receiverId = call.request.headers["X-BitChord-Receiver-Id"]
-                    val receiverPort = call.request.headers["X-BitChord-Receiver-Port"]?.toIntOrNull()
-                    if (pairedClient != null && receiverId != null && receiverPort != null) {
-                        DesktopConnectController.rememberReturnRoute(client.clientId, receiverId, client.clientName,
-                            call.request.origin.remoteHost, receiverPort, bearer)
+                    val remoteHost = call.request.origin.remoteHost
+                    var authenticatedClient: AndroidPairedPeer? = null
+                    var authenticatedIsReverse = false
+                    var authenticatedReceiverId: String? = null
+                    var authenticatedReceiverPort: Int? = null
+                    var authenticatedToken: String? = null
+
+                    val handshake = try {
+                        ConnectSecureChannel.performHostHandshake(
+                            session = this,
+                            deviceId = deviceId,
+                            deviceName = deviceName,
+                            platform = "android",
+                            hostIdentity = identity,
+                        ) { clientHello, clientFingerprint, transcriptHash, req ->
+                            when (req.kind) {
+                                ConnectProtocol.AUTH_KIND_PAIR -> handleV2Pair(
+                                    remoteHost = remoteHost,
+                                    clientId = clientHello.clientId.trim().take(128),
+                                    clientFingerprint = clientFingerprint,
+                                    req = req,
+                                    hostIdentity = identity,
+                                )
+                                ConnectProtocol.AUTH_KIND_AUTH, ConnectProtocol.AUTH_KIND_PROBE -> {
+                                    val pairedMatch = authenticateV2Client(
+                                        clientId = clientHello.clientId,
+                                        clientFingerprint = clientFingerprint,
+                                        transcriptHash = transcriptHash,
+                                        tokenProof = req.tokenProof,
+                                    )
+                                    val reverseMatch = if (pairedMatch == null && req.isReverse) {
+                                        DesktopConnectController.authenticateReverseV2(
+                                            clientId = clientHello.clientId,
+                                            clientFingerprint = clientFingerprint,
+                                            transcriptHash = transcriptHash,
+                                            tokenProof = req.tokenProof,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                    val client = pairedMatch ?: reverseMatch
+                                    if (client == null) {
+                                        ConnectV2AuthResponse(
+                                            ok = false,
+                                            error = "auth_failed",
+                                            message = "Authentication failed. Pair again.",
+                                        )
+                                    } else if (req.kind == ConnectProtocol.AUTH_KIND_PROBE) {
+                                        val playback = withContext(Dispatchers.Main) {
+                                            snapshotPlaybackState(System.currentTimeMillis())
+                                        }
+                                        ConnectV2AuthResponse(
+                                            ok = true,
+                                            deviceId = deviceId,
+                                            deviceName = deviceName,
+                                            hostFingerprint = identity.fingerprint,
+                                            isPlaying = playback.isPlaying,
+                                            activeTrackTitle = playback.track?.title,
+                                        )
+                                    } else {
+                                        authenticatedClient = client
+                                        authenticatedIsReverse = pairedMatch == null
+                                        authenticatedReceiverId = req.receiverId?.trim()?.take(128)?.takeIf { it.isNotEmpty() }
+                                        authenticatedReceiverPort = req.receiverPort?.takeIf { it in 1..65535 }
+                                        authenticatedToken = pairedMatch?.token
+                                        ConnectV2AuthResponse(
+                                            ok = true,
+                                            deviceId = deviceId,
+                                            deviceName = deviceName,
+                                            hostFingerprint = identity.fingerprint,
+                                        )
+                                    }
+                                }
+                                else -> ConnectV2AuthResponse(
+                                    ok = false,
+                                    error = "invalid_request",
+                                    message = "Unsupported auth kind.",
+                                )
+                            }
+                        }
+                    } catch (_: CancellationException) {
+                        return@webSocket
+                    } catch (e: Exception) {
+                        Log.d(TAG, "v2 handshake failed: ${e.javaClass.simpleName}")
+                        return@webSocket
+                    } ?: return@webSocket
+
+                    if (!handshake.authResponse.ok) return@webSocket
+                    if (handshake.authRequest.kind != ConnectProtocol.AUTH_KIND_AUTH) {
+                        handshake.session.close(CloseReason(CloseReason.Codes.NORMAL, "done"))
+                        return@webSocket
+                    }
+
+                    val client = authenticatedClient ?: return@webSocket
+                    val receiverId = authenticatedReceiverId
+                    val receiverPort = authenticatedReceiverPort
+                    val pairedToken = authenticatedToken
+                    if (!authenticatedIsReverse && pairedToken != null && receiverId != null && receiverPort != null) {
+                        DesktopConnectController.rememberReturnRoute(
+                            clientId = client.clientId,
+                            receiverId = receiverId,
+                            name = client.clientName,
+                            host = remoteHost,
+                            port = receiverPort,
+                            pairedToken = pairedToken,
+                            peerFingerprint = handshake.clientFingerprint,
+                            hostDeviceId = deviceId,
+                        )
                     }
                     val sessionId = UUID.randomUUID().toString()
+                    val epoch = sessionEpochCounter.incrementAndGet()
+                    val routeId = DesktopConnectController.returnDevice(client.clientId, receiverId, authenticatedIsReverse)
                     val active = ActiveSession(
                         sessionId = sessionId,
+                        sessionEpoch = epoch,
                         clientId = client.clientId,
                         clientName = client.clientName,
-                        session = this,
+                        returnDeviceId = routeId,
+                        secureSession = handshake.session,
                     )
+                    // Evict stale duplicate sessions for the same clientId.
+                    val staleSessions = sessions.values.filter { it.clientId == client.clientId }
+                    staleSessions.forEach { stale ->
+                        sessions.remove(stale.sessionId)
+                        scope.launch {
+                            runCatching {
+                                stale.secureSession.close(CloseReason(CloseReason.Codes.GOING_AWAY, "session_replaced"))
+                            }
+                        }
+                    }
                     sessions[sessionId] = active
                     _state.update { it.copy(connectedClientsCount = sessions.size) }
                     try {
-                        val welcome = snapshotWelcomeFrame()
+                        val controlledId = DesktopConnectController.state.value.connectedDeviceId
+                        active.handoff.begin(active.returnDeviceId != null && controlledId == active.returnDeviceId)
+                        val welcome = snapshotWelcomeFrame(active)
                         sendFrame(active, welcome)
 
-                        for (frame in incoming) {
-                            if (frame !is Frame.Text) continue
-                            val text = frame.readText()
-                            if (text.length > MAX_WS_FRAME_BYTES) continue
+                        while (true) {
+                            val text = active.secureSession.receiveEncrypted(MAX_WS_FRAME_BYTES.toInt()) ?: break
                             val message = runCatching { json.decodeFromString<ConnectClientFrame>(text) }.getOrNull()
                                 ?: continue
                             handleClientMessage(active, message)
@@ -433,8 +620,9 @@ object AndroidConnectHost {
                     } catch (e: Exception) {
                         Log.d(TAG, "ws session ended: ${e.message}")
                     } finally {
-                        sessions.remove(sessionId)
-                        _state.update { it.copy(connectedClientsCount = sessions.size) }
+                        if (sessions.remove(sessionId, active)) {
+                            _state.update { it.copy(connectedClientsCount = sessions.size) }
+                        }
                     }
                 }
             }
@@ -451,23 +639,175 @@ object AndroidConnectHost {
         return engine to actualPort
     }
 
-    private suspend fun snapshotWelcomeFrame(): ConnectServerFrame =
+    private suspend fun handleV2Pair(
+        remoteHost: String,
+        clientId: String,
+        clientFingerprint: String,
+        req: ConnectV2AuthRequest,
+        hostIdentity: ConnectCrypto.IdentityKeyPair,
+    ): ConnectV2AuthResponse {
+        val clientName = req.clientName.trim().take(80)
+        if (clientId.isBlank() || clientName.isBlank()) {
+            return ConnectV2AuthResponse(ok = false, error = "invalid_request", message = "Missing clientId or clientName.")
+        }
+        val isPrompt = req.mode.equals(ConnectProtocol.PAIR_MODE_PROMPT, ignoreCase = true)
+        if (isPrompt) {
+            val reqId = UUID.randomUUID().toString()
+            val (acquire, retrySec) = pairingGuard.tryAcquirePromptSlot(remoteHost, reqId)
+            when (acquire) {
+                PairingGuard.PromptAcquireResult.BUSY -> return ConnectV2AuthResponse(
+                    ok = false,
+                    error = "pair_busy",
+                    message = "Another pairing request is awaiting approval on Phone.",
+                )
+                PairingGuard.PromptAcquireResult.RATE_LIMITED -> return ConnectV2AuthResponse(
+                    ok = false,
+                    error = "rate_limited",
+                    message = "Too many pairing requests. Try again shortly.",
+                    retryAfterSec = retrySec,
+                )
+                PairingGuard.PromptAcquireResult.ACQUIRED -> Unit
+            }
+            val deferred = CompletableDeferred<Boolean>()
+            pendingApprovals[reqId] = deferred
+            _pendingPairRequest.value = AndroidPendingPairRequest(
+                requestId = reqId,
+                clientId = clientId,
+                clientName = clientName,
+                platform = req.platform.trim().take(32).ifBlank { "pc" },
+                remoteAddress = remoteHost,
+                clientFingerprint = ConnectCrypto.formatShortFingerprint(clientFingerprint),
+            )
+            val approved = try {
+                withTimeoutOrNull(PAIR_PROMPT_TIMEOUT_MS) { deferred.await() }
+            } finally {
+                pendingApprovals.remove(reqId)
+                if (_pendingPairRequest.value?.requestId == reqId) {
+                    _pendingPairRequest.value = null
+                }
+            }
+            pairingGuard.releasePromptSlot(remoteHost, reqId, declined = approved != true)
+            if (approved == null) {
+                return ConnectV2AuthResponse(ok = false, error = "pair_timeout", message = "Pairing request timed out.")
+            }
+            if (!approved) {
+                return ConnectV2AuthResponse(ok = false, error = "pair_declined", message = "Pairing request was declined on Phone.")
+            }
+        } else {
+            val retrySec = pairingGuard.checkPinAllowed(remoteHost)
+            if (retrySec != null) {
+                return ConnectV2AuthResponse(
+                    ok = false,
+                    error = "rate_limited",
+                    message = "Too many failed pairing attempts. Try again shortly.",
+                    retryAfterSec = retrySec,
+                )
+            }
+            val submittedPin = req.pin.filter(Char::isDigit)
+            if (!ConnectCrypto.constantTimeEquals(submittedPin, currentPin)) {
+                pairingGuard.recordPinFailure(remoteHost)
+                return ConnectV2AuthResponse(ok = false, error = "invalid_pin", message = "Incorrect pairing PIN.")
+            }
+            pairingGuard.recordPinSuccess(remoteHost)
+        }
+
+        val token = ConnectCrypto.generateToken()
+        val entry = AndroidPairedPeer(
+            clientId = clientId,
+            clientName = clientName,
+            platform = req.platform.trim().take(32).ifBlank { "pc" },
+            token = token,
+            identityFingerprint = clientFingerprint,
+            protocolVersion = ConnectProtocol.VERSION,
+        )
+        val updated = synchronized(pairedLock) {
+            paired[entry.clientId] = entry
+            savePairedClientsLocked()
+            paired.values.toList()
+        }
+        _state.update { it.copy(pairedClients = updated) }
+        if (!isPrompt && autoRotatePinEnabled) {
+            rotatePin()
+        }
+        val recId = req.receiverId?.trim()?.take(128)?.takeIf { it.isNotEmpty() }
+        val recPort = req.receiverPort?.takeIf { it in 1..65535 }
+        if (recId != null && recPort != null) {
+            DesktopConnectController.rememberReturnRoute(
+                clientId = entry.clientId,
+                receiverId = recId,
+                name = entry.clientName,
+                host = remoteHost,
+                port = recPort,
+                pairedToken = token,
+                peerFingerprint = clientFingerprint,
+                hostDeviceId = deviceId,
+            )
+        }
+        return ConnectV2AuthResponse(
+            ok = true,
+            token = token,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            hostFingerprint = hostIdentity.fingerprint,
+            protocolVersion = ConnectProtocol.VERSION,
+        )
+    }
+
+    private fun authenticateV2Client(
+        clientId: String,
+        clientFingerprint: String,
+        transcriptHash: ByteArray,
+        tokenProof: String,
+    ): AndroidPairedPeer? {
+        if (clientId.isBlank() || clientFingerprint.isBlank() || tokenProof.isBlank()) return null
+        val entry = synchronized(pairedLock) { paired[clientId] } ?: return null
+        if (entry.requiresRepair) return null
+        if (!ConnectCrypto.constantTimeEquals(entry.identityFingerprint, clientFingerprint)) return null
+        if (!ConnectCrypto.verifyTokenProof(entry.token, transcriptHash, ConnectSecureChannel.LABEL_TOKEN_PROOF, tokenProof)) {
+            return null
+        }
+        return entry
+    }
+
+    private suspend fun snapshotWelcomeFrame(active: ActiveSession): ConnectServerFrame =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             main.post {
                 val now = System.currentTimeMillis()
+                val controlledId = DesktopConnectController.state.value.connectedDeviceId
                 val frame = ConnectServerFrame(
                     type = ConnectProtocol.FRAME_WELCOME,
                     deviceId = deviceId,
                     deviceName = deviceName,
                     serverMs = now,
-                    state = snapshotPlaybackState(now),
+                    state = snapshotPlaybackState(now, active.sessionId, active.sessionEpoch),
                     queue = snapshotQueueState().copy(seq = queueSeq.get()),
+                    sessionId = active.sessionId,
+                    sessionEpoch = active.sessionEpoch,
+                    protocolVersion = ConnectProtocol.VERSION,
+                    canReturnOutput = active.returnDeviceId != null,
+                    controlsPeer = active.returnDeviceId != null && controlledId == active.returnDeviceId,
                 )
                 cont.resumeWith(Result.success(frame))
             }
         }
 
     private suspend fun handleClientMessage(active: ActiveSession, message: ConnectClientFrame) {
+        if (message.protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION) {
+            sendFrame(
+                active,
+                ConnectServerFrame(
+                    type = ConnectProtocol.FRAME_ERROR,
+                    error = "protocol_incompatible",
+                    message = "Incompatible Cross Control protocol version.",
+                    sessionId = active.sessionId,
+                    sessionEpoch = active.sessionEpoch,
+                ),
+            )
+            return
+        }
+        if (message.sessionId != null && message.sessionId != active.sessionId) return
+        if (message.sessionEpoch != null && message.sessionEpoch != active.sessionEpoch) return
+
         when (message.type) {
             ConnectProtocol.FRAME_PING -> {
                 sendFrame(
@@ -476,6 +816,8 @@ object AndroidConnectHost {
                         type = ConnectProtocol.FRAME_PONG,
                         clientMs = message.clientMs,
                         serverMs = System.currentTimeMillis(),
+                        sessionId = active.sessionId,
+                        sessionEpoch = active.sessionEpoch,
                     ),
                 )
             }
@@ -486,8 +828,10 @@ object AndroidConnectHost {
                         type = ConnectProtocol.FRAME_QUEUE,
                         serverMs = now,
                         queue = snapshotQueueState().copy(seq = queueSeq.get()),
+                        sessionId = active.sessionId,
+                        sessionEpoch = active.sessionEpoch,
                     )
-                    val sFrame = buildStateFrame(bumpSeq = false)
+                    val sFrame = buildStateFrame(bumpSeq = false, sessionId = active.sessionId, epoch = active.sessionEpoch)
                     scope.launch {
                         sendFrame(active, qFrame)
                         sendFrame(active, sFrame)
@@ -495,9 +839,47 @@ object AndroidConnectHost {
                 }
             }
             ConnectProtocol.FRAME_CONTROL -> {
-                kotlinx.coroutines.withContext(Dispatchers.Main) { handleControlMain(message) }
+                if (!active.markCommandSeen(message.commandId)) return
+                if (message.action == ConnectProtocol.ACTION_PLAY_ON_CONTROLLER) {
+                    val peer = active.returnDeviceId
+                    if (peer == null) {
+                        sendFrame(
+                            active,
+                            ConnectServerFrame(
+                                type = ConnectProtocol.FRAME_ERROR,
+                                error = "no_return_route",
+                                commandId = message.commandId,
+                            ),
+                        )
+                    } else {
+                        withContext(Dispatchers.Main) { DesktopConnectController.connect(peer) }
+                    }
+                    return
+                }
+                val controllingRemote = DesktopConnectController.state.value.run { connected || connecting }
+                if (!active.handoff.accepts(message.action, controllingRemote)) {
+                    sendFrame(
+                        active,
+                        ConnectServerFrame(
+                            type = ConnectProtocol.FRAME_ERROR,
+                            error = "owner_changed",
+                            commandId = message.commandId,
+                        ),
+                    )
+                    return
+                }
+                withContext(Dispatchers.Main) { handleControlMain(message) }
                 if (message.action == ConnectProtocol.ACTION_PAUSE && message.clientMs != null) {
-                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_PAUSED, clientMs = message.clientMs))
+                    sendFrame(
+                        active,
+                        ConnectServerFrame(
+                            type = ConnectProtocol.FRAME_PAUSED,
+                            clientMs = message.clientMs,
+                            sessionId = active.sessionId,
+                            sessionEpoch = active.sessionEpoch,
+                            commandId = message.commandId,
+                        ),
+                    )
                 }
             }
         }
@@ -512,6 +894,7 @@ object AndroidConnectHost {
                 ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE,
                 ConnectProtocol.ACTION_LOAD_QUEUE,
                 ConnectProtocol.ACTION_JUMP_TO,
+                ConnectProtocol.ACTION_CLAIM_OUTPUT,
             ) && DesktopConnectController.state.value.run { connected || connecting }
         ) {
             DesktopConnectController.disconnect(resumeHere = false)
@@ -539,7 +922,7 @@ object AndroidConnectHost {
             ConnectProtocol.ACTION_SET_REPEAT -> message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
             ConnectProtocol.ACTION_SET_SHUFFLE -> message.shuffle?.let { player.shuffleModeEnabled = it }
             ConnectProtocol.ACTION_LOAD_QUEUE -> {
-                val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS)
+                val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS).map(ConnectTrack::sanitized)
                 if (tracks.isNotEmpty()) {
                     val idx = (message.index ?: 0).coerceIn(0, tracks.lastIndex)
                     val items = tracks.map { it.toAndroidSong().toMediaItem() }
@@ -550,7 +933,7 @@ object AndroidConnectHost {
                 }
             }
             ConnectProtocol.ACTION_JUMP_TO -> {
-                val vid = message.videoId?.takeIf { it.isNotBlank() } ?: return
+                val vid = message.videoId?.trim()?.take(128)?.takeIf { it.isNotBlank() } ?: return
                 val idx = message.index?.takeIf { it in 0 until player.mediaItemCount && player.getMediaItemAt(it).mediaId == vid }
                     ?: (0 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == vid }
                 if (idx != null) {
@@ -562,17 +945,27 @@ object AndroidConnectHost {
         onPlaybackChanged()
     }
 
-    private fun buildStateFrame(bumpSeq: Boolean): ConnectServerFrame {
+    private fun buildStateFrame(
+        bumpSeq: Boolean,
+        sessionId: String? = null,
+        epoch: Long = sessionEpochCounter.get(),
+    ): ConnectServerFrame {
         val now = System.currentTimeMillis()
         val seq = if (bumpSeq) stateSeq.incrementAndGet() else stateSeq.get()
         return ConnectServerFrame(
             type = ConnectProtocol.FRAME_STATE,
             serverMs = now,
-            state = snapshotPlaybackState(now).copy(seq = seq),
+            state = snapshotPlaybackState(now, sessionId, epoch).copy(seq = seq),
+            sessionId = sessionId,
+            sessionEpoch = epoch,
         )
     }
 
-    private fun snapshotPlaybackState(nowMs: Long): ConnectPlaybackState {
+    private fun snapshotPlaybackState(
+        nowMs: Long,
+        sessionId: String? = null,
+        epoch: Long = sessionEpochCounter.get(),
+    ): ConnectPlaybackState {
         val player = playerProvider?.invoke()
         val song = player?.currentMediaItem?.toSong()
         val track = song?.takeUnless(::isLocalOnlySong)?.toConnectTrack(
@@ -592,6 +985,9 @@ object AndroidConnectHost {
             volume = currentMediaVolume(),
             repeatMode = toWireRepeat(player?.repeatMode ?: Player.REPEAT_MODE_OFF),
             shuffle = player?.shuffleModeEnabled ?: false,
+            sessionId = sessionId,
+            sessionEpoch = epoch,
+            ownerDeviceId = deviceId,
         )
     }
 
@@ -631,25 +1027,21 @@ object AndroidConnectHost {
         val encoded = json.encodeToString(frame)
         sessions.values.forEach { active ->
             scope.launch {
-                active.sendMutex.withLock {
-                    runCatching { active.session.send(Frame.Text(encoded)) }
-                        .onFailure {
-                            sessions.remove(active.sessionId)
-                            _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
-                        }
-                }
+                runCatching { active.secureSession.sendEncrypted(encoded) }
+                    .onFailure {
+                        sessions.remove(active.sessionId)
+                        _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
+                    }
             }
         }
     }
 
     private suspend fun sendFrame(active: ActiveSession, frame: ConnectServerFrame) {
         val payload = json.encodeToString(frame)
-        active.sendMutex.withLock {
-            runCatching { active.session.send(Frame.Text(payload)) }
-        }
+        runCatching { active.secureSession.sendEncrypted(payload) }
     }
 
-    private fun registerNsd(context: Context, port: Int) {
+    private fun registerNsd(context: Context, port: Int, fingerprint: String) {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         unregisterNsd()
         val info = NsdServiceInfo().apply {
@@ -660,6 +1052,7 @@ object AndroidConnectHost {
             setAttribute("name", deviceName)
             setAttribute("platform", "android")
             setAttribute("v", ConnectProtocol.VERSION.toString())
+            setAttribute("fp", fingerprint)
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
@@ -680,7 +1073,7 @@ object AndroidConnectHost {
         runCatching { nsd.unregisterService(reg) }
     }
 
-    private fun startUdpListener() {
+    private fun startUdpListener(fingerprint: String) {
         if (udpSocket != null) return
         val socket = runCatching {
             DatagramSocket(null).apply {
@@ -708,6 +1101,7 @@ object AndroidConnectHost {
                         deviceName = deviceName,
                         platform = "android",
                         port = boundPort,
+                        identityFingerprint = fingerprint,
                     )
                     val bytes = json.encodeToString(reply).toByteArray(StandardCharsets.UTF_8)
                     runCatching {
@@ -725,22 +1119,18 @@ object AndroidConnectHost {
         udpSocket = null
     }
 
-    private fun authenticateToken(token: String): AndroidPairedPeer? {
-        if (token.isBlank()) return null
-        val list = synchronized(pairedLock) { paired.values.toList() }
-        return list.firstOrNull { constantTimeEquals(it.token, token) }
-    }
-
-    private fun constantTimeEquals(a: String, b: String): Boolean {
-        val ab = a.toByteArray(StandardCharsets.UTF_8)
-        val bb = b.toByteArray(StandardCharsets.UTF_8)
-        return ab.size == bb.size && MessageDigest.isEqual(ab, bb)
-    }
-
-    private fun generateToken(): String {
-        val bytes = ByteArray(32)
-        random.nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
+    private fun loadOrCreateIdentity(): ConnectCrypto.IdentityKeyPair {
+        cachedIdentity?.let { return it }
+        val store = prefs
+        val existing = ConnectCrypto.IdentityKeyPair.deserialize(store?.getString(KEY_IDENTITY, null))
+        if (existing != null) {
+            cachedIdentity = existing
+            return existing
+        }
+        val created = ConnectCrypto.IdentityKeyPair.generate()
+        store?.edit()?.putString(KEY_IDENTITY, created.serialize())?.apply()
+        cachedIdentity = created
+        return created
     }
 
     private fun loadOrCreateDeviceId(): String {
@@ -753,10 +1143,10 @@ object AndroidConnectHost {
     }
 
     private fun loadOrCreatePin(): String {
-        val store = prefs ?: return "%06d".format(random.nextInt(1_000_000))
+        val store = prefs ?: return ConnectCrypto.generatePin(ConnectProtocol.MIN_PIN_LENGTH)
         val existing = store.getString(KEY_PIN, null)?.filter(Char::isDigit)
-        if (!existing.isNullOrEmpty() && existing.length in 4..6) return existing
-        val created = "%06d".format(random.nextInt(1_000_000))
+        if (!existing.isNullOrEmpty() && ConnectCrypto.isValidPin(existing)) return existing
+        val created = ConnectCrypto.generatePin(ConnectProtocol.MIN_PIN_LENGTH)
         store.edit().putString(KEY_PIN, created).apply()
         return created
     }
