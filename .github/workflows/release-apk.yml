@@ -67,8 +67,8 @@ jobs:
         run: |
           ./gradlew :shared:jvmTest --tests "com.music.bitchord.data.connect.*" :app:testDevDebugUnitTest --tests "com.music.bitchord.playback.connect.*"
 
-      - name: Build Signed Phone (+ Wear OS) and TV Prod Release APKs
-        run: ./gradlew :app:assembleProdRelease :tv:assembleProdRelease
+      - name: Build Signed Phone (+ Wear OS) Prod Release APK
+        run: ./gradlew :app:assembleProdRelease
 
       - name: Collect, rename, and verify signed APKs
         run: |
