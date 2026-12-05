@@ -11,7 +11,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.BindException
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -39,7 +38,7 @@ class ConnectCioListenerTest {
                         assertEquals(listOf(occupied.localPort, 0), attemptedPorts)
                         assertTrue(actualPort > 0 && actualPort != occupied.localPort)
                         Socket("127.0.0.1", actualPort).use { assertTrue(it.isConnected) }
-                        assertTrue(engineFailures.all { it is BindException })
+                        assertTrue(engineFailures.all { it.isConnectBindFailure() })
                     } finally {
                         stopConnectCio(server)
                     }

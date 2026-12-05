@@ -76,7 +76,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -448,7 +447,7 @@ object AndroidConnectHost {
         }
 
         val engineScope = CoroutineScope(scope.coroutineContext + CoroutineExceptionHandler { _, failure ->
-            if (failure !is BindException) startupLog.log(Level.WARNING, "Cross Control CIO engine failed", failure)
+            if (!failure.isConnectBindFailure()) startupLog.log(Level.WARNING, "Cross Control CIO engine failed", failure)
         })
         fun create(bindPort: Int) = engineScope.embeddedServer(
             CIO, host = "0.0.0.0", port = bindPort, watchPaths = emptyList(),

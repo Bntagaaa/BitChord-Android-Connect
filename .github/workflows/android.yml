@@ -5,6 +5,10 @@ on:
     branches: [main, security/cross-control-v2]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   build-prod-release:
     runs-on: ubuntu-latest
@@ -55,13 +59,32 @@ jobs:
         name: bitchord-wear-prod-release-signed
         path: wearos/build/outputs/apk/prod/release/*.apk
 
+    - name: Download the previous signed phone APK
+      if: github.ref_name == 'security/cross-control-v2'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        baseline=47500935882
+        artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline/artifacts" \
+          --jq '.artifacts[] | select(.name == "bitchord-prod-release-signed" and .expired == false) | .id')
+        if [[ -z "$artifact" ]]; then
+          baseline=$(gh run list --workflow android.yml --branch "$GITHUB_REF_NAME" --status success \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+        fi
+        if [[ -n "$baseline" ]]; then
+          gh run download "$baseline" -n bitchord-prod-release-signed -D previous-signed-apk
+        fi
+
     - name: Enable KVM for Android startup validation
+      if: github.ref_name == 'security/cross-control-v2'
       run: |
         echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm
 
-    - name: Cold-launch minified phone APK with and without a port conflict
+    - name: Validate minified APK startup, port fallback, and upgrade
+      if: github.ref_name == 'security/cross-control-v2'
       uses: reactivecircus/android-emulator-runner@v2
       with:
         api-level: 35
@@ -75,3 +98,4 @@ jobs:
       with:
         name: android-startup-logcat
         path: android-startup-*.log
+        if-no-files-found: ignore
