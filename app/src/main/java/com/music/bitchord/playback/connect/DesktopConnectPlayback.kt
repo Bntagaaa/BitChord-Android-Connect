@@ -9,11 +9,17 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.connect.ConnectClientFrame
+import com.music.bitchord.data.connect.ConnectCrypto
+import com.music.bitchord.data.connect.ConnectFailureReason
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
+import com.music.bitchord.data.connect.ConnectSecureChannel
 import com.music.bitchord.data.connect.ConnectServerFrame
 import com.music.bitchord.data.connect.ConnectTrack
+import com.music.bitchord.data.connect.ConnectV2AuthRequest
+import com.music.bitchord.data.connect.HostIdentityMismatchException
+import com.music.bitchord.data.connect.ProtocolIncompatibleException
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.playback.cast.CastSink
@@ -22,15 +28,9 @@ import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
-import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
-import io.ktor.http.HttpHeaders
 import io.ktor.websocket.CloseReason
-import io.ktor.websocket.Frame
-import io.ktor.websocket.close
-import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +38,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
@@ -94,8 +93,9 @@ class DesktopConnectPlayback(
 
     @Volatile private var routeGeneration = 0L
     @Volatile private var pauseReceipt: Pair<Long, kotlinx.coroutines.CompletableDeferred<Unit>>? = null
-    private val sendMutex = Mutex()
-    @Volatile private var session: DefaultClientWebSocketSession? = null
+    @Volatile private var session: ConnectSecureChannel.SecureSession? = null
+    @Volatile private var currentSessionId: String? = null
+    @Volatile private var currentSessionEpoch: Long = 0L
     private var connectionJob: Job? = null
     private var upcomingDebounceJob: Job? = null
     private var activeDevice: SavedDesktopDevice? = null
@@ -137,7 +137,7 @@ class DesktopConnectPlayback(
         }
 
     override val durationMs: Long
-        get() = remoteState?.durationMs?.takeIf { it > 0L } ?: C.TIME_UNSET
+        get() = remoteState?.effectiveDurationMs()?.takeIf { it > 0L } ?: C.TIME_UNSET
 
     override val deviceVolume: Int
         get() = ((remoteState?.volume ?: DesktopConnectController.volume.value).coerceIn(0f, 1f) * 100f).roundToInt()
@@ -151,6 +151,8 @@ class DesktopConnectPlayback(
         activeDevice = device
         val connectionGeneration = routeGeneration
         lastAppliedSeq = -1L
+        currentSessionId = null
+        currentSessionEpoch = 0L
         clockOffsetMs = 0L
         remoteState = null
         remoteQueue = ConnectQueueState()
@@ -159,51 +161,97 @@ class DesktopConnectPlayback(
         connectionJob = scope.launch(Dispatchers.IO) {
             var disconnectError: String? = null
             var unauthorizedId: String? = null
+            val clientId = DesktopConnectController.localClientId()
+            val clientIdentity = DesktopConnectController.localIdentity()
+            val receiver = AndroidConnectHost.state.value
             try {
-                wsClient.webSocket(
-                    urlString = "ws://${device.host}:${device.port}/connect/ws",
-                    request = {
-                        header(HttpHeaders.Authorization, "Bearer ${device.token}")
-                        val receiver = AndroidConnectHost.state.value
-                        if (device.pairedClientId == null && receiver.running) {
-                            header("X-BitChord-Receiver-Id", receiver.deviceId)
-                            header("X-BitChord-Receiver-Port", receiver.port.toString())
+                wsClient.webSocket(urlString = "ws://${device.host}:${device.port}${ConnectProtocol.WS_V2_PATH}") {
+                    val hs = ConnectSecureChannel.performClientHandshake(
+                        session = this,
+                        clientId = clientId,
+                        clientIdentity = clientIdentity,
+                        expectedHostFingerprint = device.identityFingerprint,
+                        expectedHostDeviceId = device.deviceId,
+                    ) { transcriptHash ->
+                        ConnectV2AuthRequest(
+                            kind = ConnectProtocol.AUTH_KIND_AUTH,
+                            clientSignature = ConnectCrypto.signTranscript(
+                                clientIdentity.privateKey,
+                                transcriptHash,
+                                ConnectSecureChannel.LABEL_CLIENT_AUTH,
+                            ),
+                            tokenProof = ConnectCrypto.computeTokenProof(
+                                device.token,
+                                transcriptHash,
+                                ConnectSecureChannel.LABEL_TOKEN_PROOF,
+                            ),
+                            isReverse = device.pairedClientId != null,
+                            receiverId = receiver.deviceId.takeIf { device.pairedClientId == null && receiver.running && it.isNotBlank() },
+                            receiverPort = receiver.port.takeIf { device.pairedClientId == null && receiver.running && it in 1..65535 },
+                        )
+                    }
+                    if (!hs.authResponse.ok) {
+                        if (hs.authResponse.error == "auth_failed") {
+                            unauthorizedId = device.deviceId
                         }
-                    },
-                ) {
-                    session = this
+                        disconnectError = hs.authResponse.message?.takeIf { it.isNotBlank() }
+                            ?: if (hs.authResponse.error == "protocol_incompatible") {
+                                ConnectFailureReason.PROTOCOL_INCOMPATIBLE.userMessage(device.name)
+                            } else {
+                                "Authentication failed for ${device.name}. Pair again with the PIN."
+                            }
+                        return@webSocket
+                    }
+
+                    val secureSession = hs.session
+                    session = secureSession
                     val pingJob = launch {
                         while (isActive) {
-                            sendFrame(ConnectClientFrame.ping(System.currentTimeMillis()))
                             delay(PING_INTERVAL_MS)
+                            sendFrame(
+                                ConnectClientFrame.ping(System.currentTimeMillis()).copy(
+                                    sessionId = currentSessionId,
+                                    sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
+                                ),
+                            )
                         }
                     }
                     try {
-                        for (frame in incoming) {
-                            if (frame !is Frame.Text) continue
+                        while (true) {
+                            val text = secureSession.receiveEncrypted() ?: break
                             val serverFrame = runCatching {
-                                json.decodeFromString<ConnectServerFrame>(frame.readText())
+                                json.decodeFromString<ConnectServerFrame>(text)
                             }.getOrNull() ?: continue
                             if (connectionGeneration != routeGeneration && serverFrame.type != ConnectProtocol.FRAME_PAUSED) continue
                             handleServerFrame(device, serverFrame)
                         }
                         val reason = closeReason.await()
                         if (reason?.code == CloseReason.Codes.VIOLATED_POLICY.code) {
-                            unauthorizedId = device.deviceId
-                            disconnectError = "Device was unpaired on PC. Pair again with the PIN."
+                            if (reason.message == "protocol_incompatible") {
+                                disconnectError = ConnectFailureReason.PROTOCOL_INCOMPATIBLE.userMessage(device.name)
+                            } else {
+                                unauthorizedId = device.deviceId
+                                disconnectError = "Device was unpaired on PC. Pair again with the PIN."
+                            }
                         }
                     } finally {
                         pingJob.cancel()
-                        if (session === this) session = null
+                        if (session === secureSession) session = null
                     }
                 }
             } catch (_: CancellationException) {
                 return@launch
+            } catch (_: HostIdentityMismatchException) {
+                disconnectError = ConnectFailureReason.IDENTITY_MISMATCH.userMessage(device.name)
+            } catch (_: ProtocolIncompatibleException) {
+                disconnectError = ConnectFailureReason.PROTOCOL_INCOMPATIBLE.userMessage(device.name)
             } catch (e: Exception) {
                 Log.w(TAG, "Connect WebSocket failed for ${device.host}:${device.port}", e)
                 disconnectError = "Couldn't reach ${device.name} (${device.host}:${device.port})"
             } finally {
                 if (connectionGeneration == routeGeneration) {
+                    currentSessionId = null
+                    currentSessionEpoch = 0L
                     main.post {
                         if (connectionGeneration == routeGeneration) {
                             teardownLocal(resumeHere = false)
@@ -470,6 +518,8 @@ class DesktopConnectPlayback(
             ConnectProtocol.FRAME_WELCOME -> {
                 val now = System.currentTimeMillis()
                 if (frame.serverMs > 0L) clockOffsetMs = frame.serverMs - now
+                currentSessionId = frame.sessionId
+                currentSessionEpoch = frame.sessionEpoch
                 main.post {
                     if (activeDevice !== device) return@post
                     onWelcomeMain(device, frame)
@@ -697,17 +747,19 @@ class DesktopConnectPlayback(
         }
     }
 
-    private suspend fun pauseBeforeReturn(socket: DefaultClientWebSocketSession, generation: Long, reason: String): Boolean {
+    private suspend fun pauseBeforeReturn(
+        socket: ConnectSecureChannel.SecureSession,
+        generation: Long,
+        reason: String,
+    ): Boolean {
         val receipt = kotlinx.coroutines.CompletableDeferred<Unit>()
         pauseReceipt = generation to receipt
         return try {
             com.music.bitchord.data.connect.confirmHandoff(
                 pauseAndFlush = {
-                    val pause = ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE).copy(clientMs = generation)
-                    sendMutex.withLock {
-                        socket.send(Frame.Text(json.encodeToString(pause)))
-                        socket.flush()
-                    }
+                    val pause = sessionFrame(ConnectClientFrame.control(ConnectProtocol.ACTION_PAUSE).copy(clientMs = generation))
+                    socket.sendEncrypted(json.encodeToString(pause))
+                    socket.raw.flush()
                     receipt.await()
                 },
                 close = { socket.close(CloseReason(CloseReason.Codes.NORMAL, reason)) },
@@ -717,16 +769,24 @@ class DesktopConnectPlayback(
         }
     }
 
+    private fun sessionFrame(frame: ConnectClientFrame): ConnectClientFrame =
+        if (frame.type != ConnectProtocol.FRAME_CONTROL) frame else frame.copy(
+            sessionId = currentSessionId,
+            sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
+            commandId = frame.commandId ?: UUID.randomUUID().toString(),
+        )
+
     private suspend fun sendFrame(frame: ConnectClientFrame) {
         val current = session ?: return
         sendRaw(current, frame)
     }
 
-    private suspend fun sendRaw(target: DefaultClientWebSocketSession, frame: ConnectClientFrame) {
-        sendMutex.withLock {
-            runCatching { target.send(Frame.Text(json.encodeToString(frame))) }
-                .onFailure { Log.w(TAG, "Failed to send connect frame ${frame.type}/${frame.action}", it) }
-        }
+    private suspend fun sendRaw(target: ConnectSecureChannel.SecureSession, frame: ConnectClientFrame) {
+        if (session !== target) return
+        com.music.bitchord.data.connect.sendOnSession(
+            send = { target.sendEncrypted(json.encodeToString(sessionFrame(frame))) },
+            onFailure = { Log.w(TAG, "Failed to send connect frame ${frame.type}/${frame.action}", it) },
+        )
     }
 
     private fun findIndex(player: Player, videoId: String): Int? {
