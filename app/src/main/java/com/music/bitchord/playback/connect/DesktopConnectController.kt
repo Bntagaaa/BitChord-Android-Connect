@@ -524,7 +524,12 @@ object DesktopConnectController {
         }
     }
 
-    internal fun returnDevice(clientId: String, advertised: String?, reverse: Boolean): String? =
+    internal fun returnDevice(
+        clientId: String,
+        advertised: String?,
+        reverse: Boolean,
+        peerFingerprint: String? = null,
+    ): String? =
         synchronized(lock) {
             savedDevices.values.firstOrNull {
                 if (reverse) {
@@ -532,7 +537,10 @@ object DesktopConnectController {
                 } else if (advertised != null) {
                     it.deviceId == advertised && (it.pairedClientId == clientId || it.pairedClientId == null)
                 } else {
-                    it.pairedClientId == clientId
+                    it.pairedClientId == clientId ||
+                        (!peerFingerprint.isNullOrBlank() &&
+                            it.identityFingerprint.isNotBlank() &&
+                            ConnectCrypto.constantTimeEquals(it.identityFingerprint, peerFingerprint))
                 }
             }?.deviceId
         }
@@ -781,10 +789,38 @@ object DesktopConnectController {
             for (saved in snapshot) {
                 if (saved.requiresRepair) continue
                 runCatching {
+                    // 1. Lightweight reachability + pinned identity check via /connect/info
+                    val infoRes = kotlinx.coroutines.withTimeout(2_500L) {
+                        httpClient.get("http://${saved.host}:${saved.port}/connect/info")
+                    }
+                    if (!infoRes.status.isSuccess()) return@runCatching
+                    val info = json.decodeFromString<ConnectHostInfo>(infoRes.bodyAsText())
+                    if (info.deviceId != saved.deviceId) return@runCatching
+                    if (!info.platform.equals("pc", ignoreCase = true)) return@runCatching
+                    if (info.protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION) return@runCatching
+                    val infoFp = ConnectPairLink.normalizeFingerprint(info.identityFingerprint).orEmpty()
+                    if (infoFp.isNotBlank() && !ConnectCrypto.constantTimeEquals(infoFp, saved.identityFingerprint)) {
+                        return@runCatching
+                    }
+                    registerDiscoveredPeer(
+                        id = saved.deviceId,
+                        name = info.deviceName.ifBlank { saved.name },
+                        host = saved.host,
+                        port = saved.port,
+                        serviceName = "saved-${saved.deviceId}",
+                        identityFingerprint = saved.identityFingerprint,
+                        protocolVersion = info.protocolVersion,
+                    )
+
+                    // 2. Only open an authenticated v2 probe session when phone is idle and eligible to auto-attach
+                    val eligibleForAutoAttach = withContext(Dispatchers.Main) {
+                        playback?.canAutoAttach() == true && !_state.value.connected &&
+                            !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
+                    }
+                    if (!eligibleForAutoAttach) return@runCatching
+
                     var isPlaying = false
-                    var liveName = saved.name
-                    var verified = false
-                    kotlinx.coroutines.withTimeout(3500L) {
+                    kotlinx.coroutines.withTimeout(3_500L) {
                         httpClient.webSocket(urlString = "ws://${saved.host}:${saved.port}${ConnectProtocol.WS_V2_PATH}") {
                             val hs = ConnectSecureChannel.performClientHandshake(
                                 session = this,
@@ -811,28 +847,15 @@ object DesktopConnectController {
                                 )
                             }
                             if (hs.authResponse.ok) {
-                                verified = true
                                 isPlaying = hs.authResponse.isPlaying
-                                liveName = hs.authResponse.deviceName?.ifBlank { null } ?: saved.name
                             }
                             hs.session.close(CloseReason(CloseReason.Codes.NORMAL, "probed"))
                         }
                     }
-                    if (verified) {
-                        registerDiscoveredPeer(
-                            id = saved.deviceId,
-                            name = liveName,
-                            host = saved.host,
-                            port = saved.port,
-                            serviceName = "saved-${saved.deviceId}",
-                            identityFingerprint = saved.identityFingerprint,
-                            protocolVersion = ConnectProtocol.VERSION,
-                        )
-                        if (isPlaying) withContext(Dispatchers.Main) {
-                            if (playback?.canAutoAttach() == true && !_state.value.connected &&
-                                !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
-                            ) connect(saved.deviceId)
-                        }
+                    if (isPlaying) withContext(Dispatchers.Main) {
+                        if (playback?.canAutoAttach() == true && !_state.value.connected &&
+                            !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
+                        ) connect(saved.deviceId)
                     }
                 }
             }

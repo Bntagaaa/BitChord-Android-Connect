@@ -207,13 +207,13 @@ class DesktopConnectPlayback(
                     session = secureSession
                     val pingJob = launch {
                         while (isActive) {
+                            delay(PING_INTERVAL_MS)
                             sendFrame(
                                 ConnectClientFrame.ping(System.currentTimeMillis()).copy(
                                     sessionId = currentSessionId,
                                     sessionEpoch = currentSessionEpoch.takeIf { it > 0L },
                                 ),
                             )
-                            delay(PING_INTERVAL_MS)
                         }
                     }
                     try {

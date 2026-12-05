@@ -382,8 +382,8 @@ object AndroidConnectHost {
                     serverMs = now,
                     queue = q,
                 ),
+                buildStateFrame(bumpSeq = true),
             )
-            broadcast(buildStateFrame(bumpSeq = true))
         }
     }
 
@@ -582,7 +582,12 @@ object AndroidConnectHost {
                     }
                     val sessionId = UUID.randomUUID().toString()
                     val epoch = sessionEpochCounter.incrementAndGet()
-                    val routeId = DesktopConnectController.returnDevice(client.clientId, receiverId, authenticatedIsReverse)
+                    val routeId = DesktopConnectController.returnDevice(
+                        clientId = client.clientId,
+                        advertised = receiverId,
+                        reverse = authenticatedIsReverse,
+                        peerFingerprint = handshake.clientFingerprint,
+                    )
                     val active = ActiveSession(
                         sessionId = sessionId,
                         sessionEpoch = epoch,
@@ -604,8 +609,11 @@ object AndroidConnectHost {
                     sessions[sessionId] = active
                     _state.update { it.copy(connectedClientsCount = sessions.size) }
                     try {
-                        val controlledId = DesktopConnectController.state.value.connectedDeviceId
-                        active.handoff.begin(active.returnDeviceId != null && controlledId == active.returnDeviceId)
+                        val ctrlState = DesktopConnectController.state.value
+                        val activeRemoteId = ctrlState.connectedDeviceId ?: ctrlState.connectingDeviceId
+                        // Allow a newly opened authenticated session from the PC we were controlling
+                        // (or any freshly connected paired PC while phone is controlling remote) to transfer output cleanly.
+                        active.handoff.begin(activeRemoteId != null && (active.returnDeviceId == null || activeRemoteId == active.returnDeviceId))
                         val welcome = snapshotWelcomeFrame(active)
                         sendFrame(active, welcome)
 
@@ -773,7 +781,10 @@ object AndroidConnectHost {
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             main.post {
                 val now = System.currentTimeMillis()
-                val controlledId = DesktopConnectController.state.value.connectedDeviceId
+                val ctrlState = DesktopConnectController.state.value
+                val activeRemoteId = ctrlState.connectedDeviceId ?: ctrlState.connectingDeviceId
+                val controlsConnectingPeer = activeRemoteId != null &&
+                    (active.returnDeviceId == activeRemoteId || active.returnDeviceId == null)
                 val frame = ConnectServerFrame(
                     type = ConnectProtocol.FRAME_WELCOME,
                     deviceId = deviceId,
@@ -785,7 +796,7 @@ object AndroidConnectHost {
                     sessionEpoch = active.sessionEpoch,
                     protocolVersion = ConnectProtocol.VERSION,
                     canReturnOutput = active.returnDeviceId != null,
-                    controlsPeer = active.returnDeviceId != null && controlledId == active.returnDeviceId,
+                    controlsPeer = controlsConnectingPeer,
                 )
                 cont.resumeWith(Result.success(frame))
             }
@@ -880,6 +891,12 @@ object AndroidConnectHost {
                             commandId = message.commandId,
                         ),
                     )
+                } else if (message.commandId != null) {
+                    val ack = withContext(Dispatchers.Main) {
+                        buildStateFrame(bumpSeq = true, sessionId = active.sessionId, epoch = active.sessionEpoch)
+                            .copy(commandId = message.commandId)
+                    }
+                    sendFrame(active, ack)
                 }
             }
         }
@@ -1023,15 +1040,19 @@ object AndroidConnectHost {
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }
 
-    private fun broadcast(frame: ConnectServerFrame) {
-        val encoded = json.encodeToString(frame)
+    private fun broadcast(vararg frames: ConnectServerFrame) {
+        if (frames.isEmpty()) return
+        val payloads = frames.map { json.encodeToString(it) }
         sessions.values.forEach { active ->
             scope.launch {
-                runCatching { active.secureSession.sendEncrypted(encoded) }
-                    .onFailure {
-                        sessions.remove(active.sessionId)
-                        _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
-                    }
+                for (encoded in payloads) {
+                    runCatching { active.secureSession.sendEncrypted(encoded) }
+                        .onFailure {
+                            sessions.remove(active.sessionId)
+                            _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
+                            return@launch
+                        }
+                }
             }
         }
     }
