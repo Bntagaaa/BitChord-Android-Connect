@@ -25,7 +25,7 @@
 </div>
 
 > [!IMPORTANT]
-> This repository is an unofficial, independently maintained fork of the original [BitChord](https://github.com/kushagrasinghx/BitChord) Android application, based on the Cross Control implementation from [kagefortysix/BitChord-Android](https://github.com/kagefortysix/BitChord-Android) and intended to support Cross Control with [BitChord Desktop Revived](https://github.com/Bntagaaa/BitChord-Desktop-Revived). It is not an official upstream release or an endorsement by the original developers.
+> This repository is an unofficial, independently maintained fork of the original [BitChord](https://github.com/kushagrasinghx/BitChord) Android application, based on the Cross Control implementation from [kagefortysix/BitChord-Android](https://github.com/kagefortysix/BitChord-Android) and intended to support Cross Control and Google Drive Sync with [BitChord Desktop Revived](https://github.com/Bntagaaa/BitChord-Desktop-Revived). It is not an official upstream release or an endorsement by the original developers.
 
 ---
 
