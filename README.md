@@ -122,9 +122,13 @@ Contributions to this fork are welcome! Please review our [Contributing Guide](C
 
 This fork builds upon the original application; it does not claim authorship of inherited code, branding, artwork, or features. For the official Android application, visit the [upstream releases](https://github.com/kushagrasinghx/BitChord/releases).
 
+### Cross Control — original development
+
+**Full credit for the original Cross Control system goes to [@kushagrasinghx](https://github.com/kushagrasinghx) and the upstream [BitChord](https://github.com/kushagrasinghx/BitChord) project.** The system was originally designed and developed upstream, not by this fork. This project builds on that existing implementation and adapts it for compatibility with BitChord Desktop Revived. The Cross Control name used here does not imply that this fork originated the technology.
+
 ### Fork-specific development
 
-- **[@Bntagaaa](https://github.com/Bntagaaa)** — maintainer of this independent Android fork and [BitChord Desktop Revived](https://github.com/Bntagaaa/BitChord-Desktop-Revived), including the fork-specific Cross Control integration and compatibility work.
+- **[@Bntagaaa](https://github.com/Bntagaaa)** — maintainer of this independent Android fork and [BitChord Desktop Revived](https://github.com/Bntagaaa/BitChord-Desktop-Revived), responsible for adapting the existing upstream Cross Control system for BitChord Desktop Revived, maintaining compatibility, and making fork-specific improvements.
 - **[Contributors to this fork](https://github.com/Bntagaaa/BitChord-Android-Connect/graphs/contributors)** — see repository history for individual contributions and attribution.
 
 ### Third-party acknowledgements
