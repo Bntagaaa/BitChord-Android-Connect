@@ -54,7 +54,9 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -63,13 +65,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -77,6 +84,8 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlin.math.roundToInt
 
 @Serializable
@@ -165,8 +174,12 @@ object AndroidConnectHost {
         isLenient = true
     }
 
+    private val startupLog = Logger.getLogger(TAG)
+    private val prefsLock = Any()
     private val main = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val listenerStartupLock = Mutex()
+    private var listenerStartup: Job? = null
     private val pairedLock = Any()
     private val paired = LinkedHashMap<String, AndroidPairedPeer>()
     private val sessions = ConcurrentHashMap<String, ActiveSession>()
@@ -203,17 +216,29 @@ object AndroidConnectHost {
 
     fun currentPort(): Int = boundPort
 
-    @Synchronized
-    internal fun ensureIdentity(context: Context): ConnectCrypto.IdentityKeyPair {
+    internal fun ensureIdentity(context: Context): ConnectCrypto.IdentityKeyPair = synchronized(prefsLock) {
         ensurePrefs(context.applicationContext)
-        return loadOrCreateIdentity()
+        loadOrCreateIdentity()
     }
 
-    @Synchronized
     private fun ensurePrefs(app: Context) {
         if (prefs != null) return
-        val store = EncryptedPrefs.open(app, PREFS_SECURE_NAME, PREFS_NAME)
+        val store = EncryptedPrefs.openForConnect(app, PREFS_SECURE_NAME, PREFS_NAME)
         prefs = store
+        try {
+            initializePrefs(store)
+        } catch (failure: Exception) {
+            prefs = null
+            cachedIdentity = null
+            throw failure
+        } catch (failure: LinkageError) {
+            prefs = null
+            cachedIdentity = null
+            throw failure
+        }
+    }
+
+    private fun initializePrefs(store: SharedPreferences) {
         hostEnabled = store.getBoolean(KEY_ENABLED, true)
         autoRotatePinEnabled = store.getBoolean(KEY_AUTO_ROTATE_PIN, true)
         deviceId = loadOrCreateDeviceId()
@@ -240,41 +265,50 @@ object AndroidConnectHost {
         val app = context.applicationContext
         appContext = app
         playerProvider = player
-        ensurePrefs(app)
-        if (!hostEnabled) return
-        if (server != null) return
         startListenerInternal(app)
     }
 
+    // The host lock protects publication and stop; the mutex lets a canceled
+    // start release its socket before another attempt tries to bind.
     private fun startListenerInternal(app: Context) {
-        val identity = loadOrCreateIdentity()
-        scope.launch {
-            runCatching {
-                val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT, identity)
-                server = engine
-                boundPort = actualPort
-                registerNsd(app, actualPort, identity.fingerprint)
-                startUdpListener(identity.fingerprint)
-                startHeartbeat()
-                _state.update {
-                    it.copy(
-                        enabled = hostEnabled,
-                        autoRotatePin = autoRotatePinEnabled,
-                        running = true,
-                        port = actualPort,
-                        deviceId = deviceId,
-                        deviceName = deviceName,
-                        pin = currentPin,
-                        identityFingerprint = identity.fingerprint,
-                        shortFingerprint = identity.shortFingerprint(),
-                        pairedClients = synchronized(pairedLock) { paired.values.toList() },
-                    )
+        if (server != null || listenerStartup?.isActive == true) return
+        listenerStartup = scope.launch(start = CoroutineStart.LAZY) {
+            listenerStartupLock.withLock {
+                try {
+                    val identity = ensureIdentity(app)
+                    if (!hostEnabled) return@withLock
+                    currentCoroutineContext().ensureActive()
+                    val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT, identity)
+                    var published = false
+                    try {
+                        val startupContext = currentCoroutineContext()
+                        synchronized(this@AndroidConnectHost) {
+                            startupContext.ensureActive()
+                            boundPort = actualPort
+                            server = engine
+                            published = true
+                            try {
+                                registerNsd(app, actualPort, identity.fingerprint)
+                            } catch (failure: Exception) {
+                                startupLog.log(Level.WARNING, "Cross Control mDNS registration failed", failure)
+                            }
+                            startUdpListener(identity.fingerprint)
+                            startHeartbeat()
+                            _state.update { it.copy(running = true, port = actualPort) }
+                        }
+                        startupLog.info("AndroidConnectHost listening on :$actualPort")
+                    } finally {
+                        if (!published) stopConnectCio(engine)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    startupLog.log(Level.WARNING, "Cross Control listener could not start", failure)
+                } catch (failure: LinkageError) {
+                    startupLog.log(Level.WARNING, "Cross Control listener is unavailable on this Android runtime", failure)
                 }
-                Log.i(TAG, "AndroidConnectHost listening on :$actualPort")
-            }.onFailure { err ->
-                Log.w(TAG, "Failed to start AndroidConnectHost", err)
             }
-        }
+        }.also { it.start() }
     }
 
     @Synchronized
@@ -333,6 +367,7 @@ object AndroidConnectHost {
 
     @Synchronized
     fun stop() {
+        listenerStartup?.cancel()
         heartbeatJob?.cancel()
         heartbeatJob = null
         stopUdpListener()
@@ -349,10 +384,11 @@ object AndroidConnectHost {
         }
         val running = server
         server = null
+        boundPort = ConnectProtocol.DEFAULT_PORT
         if (running != null) {
             runCatching { running.stop(gracePeriodMillis = 200L, timeoutMillis = 800L) }
         }
-        _state.update { it.copy(running = false, connectedClientsCount = 0) }
+        _state.update { it.copy(running = false, port = boundPort, connectedClientsCount = 0) }
     }
 
     fun respondToPairRequest(requestId: String, allow: Boolean) {
@@ -401,7 +437,7 @@ object AndroidConnectHost {
         }
     }
 
-    private fun startKtorServer(
+    private suspend fun startKtorServer(
         port: Int,
         identity: ConnectCrypto.IdentityKeyPair,
     ): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
@@ -411,7 +447,12 @@ object AndroidConnectHost {
             return true
         }
 
-        fun create(bindPort: Int) = embeddedServer(CIO, host = "0.0.0.0", port = bindPort) {
+        val engineScope = CoroutineScope(scope.coroutineContext + CoroutineExceptionHandler { _, failure ->
+            if (failure !is BindException) startupLog.log(Level.WARNING, "Cross Control CIO engine failed", failure)
+        })
+        fun create(bindPort: Int) = engineScope.embeddedServer(
+            CIO, host = "0.0.0.0", port = bindPort, watchPaths = emptyList(),
+        ) {
             install(WebSockets) {
                 pingPeriodMillis = 15_000L
                 timeoutMillis = 30_000L
@@ -636,15 +677,7 @@ object AndroidConnectHost {
             }
         }
 
-        val engine = try {
-            create(port).also { it.start(wait = false) }
-        } catch (_: Exception) {
-            create(0).also { it.start(wait = false) }
-        }
-        val actualPort = runCatching {
-            kotlinx.coroutines.runBlocking { engine.engine.resolvedConnectors().firstOrNull()?.port }
-        }.getOrNull() ?: port
-        return engine to actualPort
+        return startConnectCio(port, ::create)
     }
 
     private suspend fun handleV2Pair(
@@ -1142,14 +1175,16 @@ object AndroidConnectHost {
 
     private fun loadOrCreateIdentity(): ConnectCrypto.IdentityKeyPair {
         cachedIdentity?.let { return it }
-        val store = prefs
-        val existing = ConnectCrypto.IdentityKeyPair.deserialize(store?.getString(KEY_IDENTITY, null))
+        val store = checkNotNull(prefs) { "Cross Control secure storage is unavailable" }
+        val existing = ConnectCrypto.IdentityKeyPair.deserialize(store.getString(KEY_IDENTITY, null))
         if (existing != null) {
             cachedIdentity = existing
             return existing
         }
         val created = ConnectCrypto.IdentityKeyPair.generate()
-        store?.edit()?.putString(KEY_IDENTITY, created.serialize())?.apply()
+        check(store.edit().putString(KEY_IDENTITY, created.serialize()).commit()) {
+            "Unable to persist the Cross Control identity"
+        }
         cachedIdentity = created
         return created
     }

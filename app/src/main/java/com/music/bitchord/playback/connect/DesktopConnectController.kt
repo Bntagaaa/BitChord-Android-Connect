@@ -28,8 +28,10 @@ import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
 import io.ktor.websocket.CloseReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -103,6 +105,7 @@ object DesktopConnectController {
         val connectedName: String? = null,
         val connectingDeviceId: String? = null,
         val discovering: Boolean = false,
+        val initialized: Boolean = false,
         val pairing: Boolean = false,
         val error: String? = null,
     ) {
@@ -158,28 +161,53 @@ object DesktopConnectController {
     @Volatile private var playback: DesktopConnectPlayback? = null
     @Volatile private var started = false
 
+    private val startupLog = java.util.logging.Logger.getLogger(TAG)
+    private var startup: Job? = null
+
     fun ensureStarted(context: Context) {
         if (started) return
         synchronized(lock) {
-            if (started) return
+            if (started || startup?.isActive == true) return
             val app = context.applicationContext
-            appContext = app
-            prefs = EncryptedPrefs.open(app, PREFS_SECURE_NAME, PREFS_NAME)
-            AndroidConnectHost.ensureIdentity(app)
-            loadSavedDevicesLocked()
-            started = true
-        }
-        val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
-        })
-        scope.launch {
-            while (isActive) {
-                if (playback != null && !_state.value.connected) probeSavedDevices()
-                kotlinx.coroutines.delay(4000L)
+            startup = scope.launch {
+                try {
+                    val store = EncryptedPrefs.openForConnect(app, PREFS_SECURE_NAME, PREFS_NAME)
+                    AndroidConnectHost.ensureIdentity(app)
+                    val raw = store.getString(KEY_SAVED_DEVICES, null).orEmpty()
+                    synchronized(lock) {
+                        loadSavedDevicesLocked(raw)
+                        prefs = store
+                        appContext = app
+                        started = true
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control client could not initialize", failure)
+                    _state.update { it.copy(error = "Cross Control secure setup failed. Reopen settings to retry.") }
+                    return@launch
+                } catch (failure: LinkageError) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control client is unavailable on this Android runtime", failure)
+                    _state.update { it.copy(error = "Cross Control is unavailable on this Android device.") }
+                    return@launch
+                }
+
+                try {
+                    val manager = app.getSystemService(android.net.ConnectivityManager::class.java)
+                    manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+                    })
+                } catch (failure: Exception) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control network callback registration failed", failure)
+                }
+                _state.update { it.copy(initialized = true, error = null) }
+                publishDevices()
+                while (isActive) {
+                    if (playback != null && !_state.value.connected) probeSavedDevices()
+                    kotlinx.coroutines.delay(4000L)
+                }
             }
         }
-        publishDevices()
     }
 
     fun attach(target: DesktopConnectPlayback) {
@@ -326,8 +354,8 @@ object DesktopConnectController {
     internal fun localClientId(): String = getOrCreateClientId()
 
     internal fun localIdentity(): ConnectCrypto.IdentityKeyPair {
-        val app = appContext
-        return if (app != null) AndroidConnectHost.ensureIdentity(app) else ConnectCrypto.IdentityKeyPair.generate()
+        val app = checkNotNull(appContext) { "Cross Control client is unavailable" }
+        return AndroidConnectHost.ensureIdentity(app)
     }
 
     /** Connects to an already-paired PC using its saved v2 pairing secret & pinned identity. */
@@ -1004,9 +1032,8 @@ object DesktopConnectController {
         }.take(60)
     }
 
-    private fun loadSavedDevicesLocked() {
-        val raw = prefs?.getString(KEY_SAVED_DEVICES, null)?.trim().orEmpty()
-        if (raw.isEmpty()) return
+    private fun loadSavedDevicesLocked(raw: String) {
+        if (raw.isBlank()) return
         val list = runCatching { json.decodeFromString<List<SavedDesktopDevice>>(raw) }.getOrDefault(emptyList())
         savedDevices.clear()
         list.forEach { savedDevices[it.deviceId] = it }

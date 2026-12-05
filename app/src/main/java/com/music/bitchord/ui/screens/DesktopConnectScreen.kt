@@ -95,8 +95,8 @@ fun DesktopConnectScreen(
     var manualPort by rememberSaveable { mutableStateOf(ConnectProtocol.DEFAULT_PORT.toString()) }
     var manualPin by rememberSaveable { mutableStateOf("") }
 
-    DisposableEffect(Unit) {
-        val stop = DesktopConnectController.discover()
+    DisposableEffect(state.initialized) {
+        val stop = if (state.initialized) DesktopConnectController.discover() else ({})
         onDispose(stop)
     }
 

@@ -2,7 +2,7 @@ name: Android Release APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, security/cross-control-v2]
   workflow_dispatch:
 
 jobs:
@@ -54,3 +54,24 @@ jobs:
       with:
         name: bitchord-wear-prod-release-signed
         path: wearos/build/outputs/apk/prod/release/*.apk
+
+    - name: Enable KVM for Android startup validation
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
+    - name: Cold-launch minified phone APK with and without a port conflict
+      uses: reactivecircus/android-emulator-runner@v2
+      with:
+        api-level: 35
+        arch: x86_64
+        disable-animations: true
+        script: bash .github/scripts/android-startup-smoke.sh
+
+    - name: Upload startup logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: android-startup-logcat
+        path: android-startup-*.log
