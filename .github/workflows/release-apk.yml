@@ -7,15 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.10.0-connect)"
+        description: "Release tag (e.g. v1.10.2-connect)"
         required: true
+      include_tv:
+        description: "Also build signed Android TV APKs (BitChordTV-*.apk)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
   release-apk:
-    name: Android Phone & Wear OS · Signed Prod Release APKs
+    name: Android Phone, Wear OS & TV · Signed Prod Release APKs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -35,8 +40,11 @@ jobs:
         run: |
           tag="${{ inputs.tag }}"
           [ -n "$tag" ] || tag="${GITHUB_REF_NAME}"
+          include_tv="${{ inputs.include_tv }}"
+          [ -n "$include_tv" ] || include_tv="true"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Releasing Android APKs for tag: $tag"
+          echo "include_tv=$include_tv" >> "$GITHUB_OUTPUT"
+          echo "Releasing Android APKs for tag: $tag (include_tv=$include_tv)"
 
       - name: Configure local.properties and signing keystore
         run: |
@@ -66,14 +74,23 @@ jobs:
       - name: Run LAN Connect unit tests
         run: |
           ./gradlew :shared:jvmTest --tests "com.music.bitchord.data.connect.*" :app:testDevDebugUnitTest --tests "com.music.bitchord.playback.connect.*"
+          if [ "${{ steps.meta.outputs.include_tv }}" = "true" ]; then
+            ./gradlew :tv:testDevDebugUnitTest
+          fi
 
-      - name: Build Signed Phone (+ Wear OS) Prod Release APKs
-        run: ./gradlew :app:assembleProdRelease
+      - name: Build Signed Phone (+ Wear OS) and TV Prod Release APKs
+        run: |
+          if [ "${{ steps.meta.outputs.include_tv }}" = "true" ]; then
+            ./gradlew :app:assembleProdRelease :tv:assembleProdRelease
+          else
+            ./gradlew :app:assembleProdRelease
+          fi
 
       - name: Collect, rename, and verify signed APKs
         run: |
           set -euo pipefail
           tag="${{ steps.meta.outputs.tag }}"
+          include_tv="${{ steps.meta.outputs.include_tv }}"
           mkdir -p dist
 
           echo "=== Built Phone (+ Wear OS) APKs ==="
@@ -83,6 +100,15 @@ jobs:
           cp app/build/outputs/apk/prod/release/*-arm64-v8a-release.apk "dist/BitChord-${tag}_arm64-v8a.apk"
           cp app/build/outputs/apk/prod/release/*-armeabi-v7a-release.apk "dist/BitChord-${tag}_armeabi-v7a.apk"
           cp app/build/outputs/apk/prod/release/*-x86_64-release.apk "dist/BitChord-${tag}_x86_64.apk"
+
+          if [ "$include_tv" = "true" ]; then
+            echo "=== Built TV APKs ==="
+            ls -lh tv/build/outputs/apk/prod/release/
+            cp tv/build/outputs/apk/prod/release/*-universal-release.apk "dist/BitChordTV-${tag}.apk"
+            cp tv/build/outputs/apk/prod/release/*-arm64-v8a-release.apk "dist/BitChordTV-${tag}_arm64-v8a.apk"
+            cp tv/build/outputs/apk/prod/release/*-armeabi-v7a-release.apk "dist/BitChordTV-${tag}_armeabi-v7a.apk"
+            cp tv/build/outputs/apk/prod/release/*-x86_64-release.apk "dist/BitChordTV-${tag}_x86_64.apk"
+          fi
 
           apksigner_bin="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
           for apk in dist/*.apk; do

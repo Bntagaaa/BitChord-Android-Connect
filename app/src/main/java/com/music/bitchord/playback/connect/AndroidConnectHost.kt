@@ -11,12 +11,14 @@ import android.os.Looper
 import android.util.Log
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.BuildConfig
 import com.music.bitchord.auth.EncryptedPrefs
 import com.music.bitchord.data.connect.ConnectApiError
 import com.music.bitchord.data.connect.ConnectClientFrame
 import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectHostInfo
+import com.music.bitchord.data.connect.ConnectPairLink
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
@@ -78,7 +80,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -135,6 +139,7 @@ object AndroidConnectHost {
         val autoRotatePin: Boolean = true,
         val running: Boolean = false,
         val port: Int = ConnectProtocol.DEFAULT_PORT,
+        val localIp: String? = null,
         val deviceId: String = "",
         val deviceName: String = "",
         val pin: String = "",
@@ -143,6 +148,10 @@ object AndroidConnectHost {
         val pairedClients: List<AndroidPairedPeer> = emptyList(),
         val connectedClientsCount: Int = 0,
     )
+
+    internal val isTvBuild: Boolean
+        get() = BuildConfig.UPDATE_APK_PREFIX.equals("BitChordTV-", ignoreCase = true) ||
+            BuildConfig.APPLICATION_ID.contains(".tv", ignoreCase = true)
 
     private class ActiveSession(
         val sessionId: String,
@@ -293,7 +302,13 @@ object AndroidConnectHost {
                             }
                             startUdpListener(identity.fingerprint)
                             startHeartbeat()
-                            _state.update { it.copy(running = true, port = actualPort) }
+                            _state.update {
+                                it.copy(
+                                    running = true,
+                                    port = actualPort,
+                                    localIp = localIpAddress(),
+                                )
+                            }
                         }
                         startupLog.info("AndroidConnectHost listening on :$actualPort")
                     } finally {
@@ -309,6 +324,42 @@ object AndroidConnectHost {
             }
         }.also { it.start() }
     }
+
+    fun refreshLocalIp() {
+        val ip = localIpAddress()
+        _state.update { if (it.localIp == ip) it else it.copy(localIp = ip) }
+    }
+
+    internal fun buildPairingLink(hostState: State = _state.value): String? {
+        val host = hostState.localIp?.takeIf { it.isNotBlank() } ?: return null
+        if (!hostState.running || hostState.port !in 1..65535) return null
+        return ConnectPairLink(
+            host = host,
+            port = hostState.port,
+            pin = hostState.pin.takeIf { it.isNotBlank() },
+            deviceId = hostState.deviceId.takeIf { it.isNotBlank() },
+            deviceName = hostState.deviceName.takeIf { it.isNotBlank() },
+            fingerprint = hostState.identityFingerprint.takeIf { it.isNotBlank() },
+        ).toUriString()
+    }
+
+    private fun localIpAddress(): String? = runCatching {
+        val candidates = ArrayList<String>()
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                    addr.hostAddress?.let { candidates += it }
+                }
+            }
+        }
+        candidates.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
+            ?: candidates.firstOrNull()
+    }.getOrNull()
 
     @Synchronized
     fun setEnabled(enabled: Boolean) {
@@ -694,11 +745,12 @@ object AndroidConnectHost {
         if (isPrompt) {
             val reqId = UUID.randomUUID().toString()
             val (acquire, retrySec) = pairingGuard.tryAcquirePromptSlot(remoteHost, reqId)
+            val deviceLabel = if (isTvBuild) "TV" else "Phone"
             when (acquire) {
                 PairingGuard.PromptAcquireResult.BUSY -> return ConnectV2AuthResponse(
                     ok = false,
                     error = "pair_busy",
-                    message = "Another pairing request is awaiting approval on Phone.",
+                    message = "Another pairing request is awaiting approval on $deviceLabel.",
                 )
                 PairingGuard.PromptAcquireResult.RATE_LIMITED -> return ConnectV2AuthResponse(
                     ok = false,
@@ -731,7 +783,7 @@ object AndroidConnectHost {
                 return ConnectV2AuthResponse(ok = false, error = "pair_timeout", message = "Pairing request timed out.")
             }
             if (!approved) {
-                return ConnectV2AuthResponse(ok = false, error = "pair_declined", message = "Pairing request was declined on Phone.")
+                return ConnectV2AuthResponse(ok = false, error = "pair_declined", message = "Pairing request was declined on $deviceLabel.")
             }
         } else {
             val retrySec = pairingGuard.checkPinAllowed(remoteHost)
@@ -1226,11 +1278,13 @@ object AndroidConnectHost {
     private fun deviceDisplayName(): String {
         val model = Build.MODEL?.trim().orEmpty()
         val brand = Build.MANUFACTURER?.trim().orEmpty()
-        return when {
-            model.isBlank() -> "Android Phone"
+        val base = when {
+            model.isBlank() -> if (isTvBuild) "Android TV" else "Android Phone"
             brand.isNotBlank() && !model.startsWith(brand, ignoreCase = true) ->
                 "${brand.replaceFirstChar(Char::uppercase)} $model"
             else -> model
-        }.take(60)
+        }
+        val labeled = if (isTvBuild && !base.contains("TV", ignoreCase = true)) "$base TV" else base
+        return labeled.take(60)
     }
 }

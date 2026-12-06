@@ -37,11 +37,14 @@ import com.music.bitchord.ui.tv.components.TvChromePinned
 import com.music.bitchord.ui.tv.components.TvListHeader
 import com.music.bitchord.ui.tv.components.TvListRow
 import com.music.bitchord.ui.tv.dialogs.TvAboutDialog
+import com.music.bitchord.ui.tv.dialogs.TvCrossControlDialog
 import com.music.bitchord.ui.tv.dialogs.TvEqualizerDialog
 import com.music.bitchord.ui.tv.dialogs.TvLyricsSourcesDialog
 import com.music.bitchord.ui.tv.dialogs.TvRefreshRateDialog
 import com.music.bitchord.ui.tv.dialogs.TvScrobbleDialog
 import com.music.bitchord.data.settings.TvPlayerStyle
+import com.music.bitchord.playback.connect.AndroidConnectHost
+import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.ui.tv.dialogs.TvThemeDialog
 import com.music.bitchord.ui.tv.dialogs.TvUpdateDialog
 import com.music.bitchord.ui.tv.display.TvRefreshRateController
@@ -51,7 +54,7 @@ import com.music.bitchord.ui.tv.theme.TvGlass
 import com.music.bitchord.ui.tv.theme.TvType
 
 // Discord Rich Presence is hidden on TV for now; TvDiscordDialog is kept for when it returns.
-private enum class SettingsSheet { Theme, RefreshRate, Equalizer, Scrobbling, LyricsSources, Update, About }
+private enum class SettingsSheet { Theme, RefreshRate, Equalizer, Scrobbling, CrossControl, LyricsSources, Update, About }
 
 private const val DefaultBlurb = "Playback, sound and display preferences for BitChord on this TV."
 
@@ -91,6 +94,8 @@ fun TvSettingsScreen(
     val refreshRate by TvRefreshRateController.preference.collectAsState()
     val reduceMotion by AppSettings.reduceAnimation.collectAsState()
     val reduceTransparency by AppSettings.reduceDynamicBlur.collectAsState()
+    val connectState by DesktopConnectController.state.collectAsState()
+    val connectHostState by AndroidConnectHost.state.collectAsState()
 
     var blurb by remember { mutableStateOf(DefaultBlurb) }
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
@@ -331,6 +336,22 @@ fun TvSettingsScreen(
 
             item { TvListHeader("Connections") }
             item {
+                val connectValue = when {
+                    connectState.connectedName != null -> connectState.connectedName
+                    connectHostState.connectedClientsCount > 0 -> "Controlled"
+                    connectHostState.enabled && connectHostState.running -> "Ready"
+                    else -> "Off"
+                }
+                TvListRow(
+                    title = "Cross Control",
+                    value = connectValue,
+                    onFocused = {
+                        blurb = "Control BitChord between this TV, your phone, and BitChord Desktop over Wi-Fi or Tailscale."
+                    },
+                    onClick = { sheet = SettingsSheet.CrossControl },
+                )
+            }
+            item {
                 TvListRow(
                     title = "Scrobbling",
                     onFocused = { blurb = "Last.fm and ListenBrainz." },
@@ -372,6 +393,7 @@ fun TvSettingsScreen(
         SettingsSheet.RefreshRate -> TvRefreshRateDialog(onDismiss = { sheet = null })
         SettingsSheet.Equalizer -> TvEqualizerDialog(onDismiss = { sheet = null })
         SettingsSheet.Scrobbling -> TvScrobbleDialog(onDismiss = { sheet = null })
+        SettingsSheet.CrossControl -> TvCrossControlDialog(onDismiss = { sheet = null })
         SettingsSheet.LyricsSources -> TvLyricsSourcesDialog(onDismiss = { sheet = null })
         SettingsSheet.Update -> update?.let { TvUpdateDialog(update = it, onDismiss = { sheet = null }) }
         SettingsSheet.About -> TvAboutDialog(onDismiss = { sheet = null })

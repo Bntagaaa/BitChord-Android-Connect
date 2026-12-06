@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,6 +54,14 @@ import com.music.bitchord.playback.connect.AndroidConnectHost
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.ui.components.PillTextField
 
+private fun connectPeerIcon(name: String, platform: String) = when {
+    platform.equals("tv", ignoreCase = true) ||
+        platform.equals("android-tv", ignoreCase = true) ||
+        name.contains("tv", ignoreCase = true) -> Icons.Rounded.Tv
+    platform.equals("android", ignoreCase = true) -> Icons.Rounded.PhoneAndroid
+    else -> Icons.Rounded.Computer
+}
+
 /**
  * Top-level Settings row right below Listen Together, opening [DesktopConnectScreen].
  */
@@ -68,7 +77,7 @@ internal fun DesktopConnectSettingsRow(onClick: () -> Unit) {
         subtitle = when {
             state.connectedName != null -> "Playing on ${state.connectedName}"
             state.connecting || state.pairing -> "Connecting…"
-            else -> "Control BitChord PC playback over Wi-Fi or Tailscale"
+            else -> "Control BitChord PC or TV playback over Wi-Fi or Tailscale"
         },
         value = if (state.connected) "Connected" else null,
         onClick = onClick,
@@ -76,8 +85,8 @@ internal fun DesktopConnectSettingsRow(onClick: () -> Unit) {
 }
 
 /**
- * Settings → Cross Control Settings: discover BitChord PCs on the local Wi-Fi (mDNS),
- * pair with a 6-digit PIN or manual IP / Tailscale / pairing link, and manage paired PCs.
+ * Settings → Cross Control Settings: discover BitChord PCs & TVs on the local Wi-Fi (mDNS),
+ * pair with a 6-digit PIN or manual IP / Tailscale / pairing link, and manage paired devices.
  */
 @Composable
 fun DesktopConnectScreen(
@@ -138,14 +147,19 @@ fun DesktopConnectScreen(
         }
 
         if (state.connected) {
+            val activeDevice = state.devices.firstOrNull { it.connected }
+            val activeIcon = connectPeerIcon(
+                name = state.connectedName.orEmpty(),
+                platform = activeDevice?.platform ?: "pc",
+            )
             SettingsGroup(
                 header = "Active speaker",
-                footer = "Audio plays directly on your PC. Controls, queue, progress, and hardware volume buttons on this phone stay synced.",
+                footer = "Audio plays directly on the connected device. Controls, queue, progress, and hardware volume buttons on this phone stay synced.",
             ) {
                 SettingsRow(
-                    icon = Icons.Rounded.Computer,
-                    title = state.connectedName ?: "BitChord PC",
-                    subtitle = "Playing on PC",
+                    icon = activeIcon,
+                    title = state.connectedName ?: "BitChord Device",
+                    subtitle = "Playing remotely",
                     trailing = {
                         Icon(
                             imageVector = Icons.Rounded.Check,
@@ -159,7 +173,7 @@ fun DesktopConnectScreen(
                 SettingsRow(
                     icon = Icons.Rounded.PhoneAndroid,
                     title = "Switch playback back to phone",
-                    subtitle = "Pause PC and continue listening here at the current position",
+                    subtitle = "Pause remote device and continue listening here at the current position",
                     onClick = { DesktopConnectController.disconnect(resumeHere = true) },
                 )
             }
@@ -167,14 +181,14 @@ fun DesktopConnectScreen(
         }
 
         SettingsGroup(
-            header = "BitChord PCs on network",
-            footer = "Open BitChord on your computer and go to Settings → Cross Control Settings to view its 6-digit PIN.",
+            header = "BitChord devices on network",
+            footer = "Open BitChord on your PC or TV and go to Settings → Cross Control to view its 6-digit PIN or approve 1-tap connect.",
         ) {
             if (state.devices.isEmpty()) {
                 SettingsRow(
                     icon = Icons.Rounded.Computer,
-                    title = if (state.discovering) "Looking for BitChord PC…" else "No PC found yet",
-                    subtitle = "Make sure your phone and PC are on the same Wi-Fi, or pair manually below.",
+                    title = if (state.discovering) "Looking for BitChord devices…" else "No devices found yet",
+                    subtitle = "Make sure your phone and PC/TV are on the same Wi-Fi, or pair manually below.",
                     trailing = if (state.discovering) {
                         { CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp) }
                     } else {
@@ -193,7 +207,7 @@ fun DesktopConnectScreen(
                         else -> "${device.host} · Tap to pair with PIN"
                     }
                     SettingsRow(
-                        icon = Icons.Rounded.Computer,
+                        icon = connectPeerIcon(device.name, device.platform),
                         title = device.name,
                         subtitle = subtitle,
                         onClick = if (device.connected) {

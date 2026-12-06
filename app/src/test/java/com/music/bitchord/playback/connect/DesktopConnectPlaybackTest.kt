@@ -391,6 +391,45 @@ class DesktopConnectPlaybackTest {
         assertFalse(DesktopConnectController.state.value.connecting)
     }
 
+    @Test
+    fun peerDiscoveryAcceptsPcTvAndAndroidWhileExcludingSelf() {
+        assertTrue(DesktopConnectController.isSupportedRemotePlatform("pc"))
+        assertTrue(DesktopConnectController.isSupportedRemotePlatform("android"))
+        assertTrue(DesktopConnectController.isSupportedRemotePlatform("tv"))
+        assertTrue(DesktopConnectController.isSupportedRemotePlatform("android-tv"))
+        assertTrue(DesktopConnectController.isSupportedRemotePlatform(""))
+        assertFalse(DesktopConnectController.isSupportedRemotePlatform("unknown-device"))
+
+        assertTrue(DesktopConnectController.isSelfPeer("client-1", "client-1", "host-1"))
+        assertTrue(DesktopConnectController.isSelfPeer("host-1", "client-1", "host-1"))
+        assertFalse(DesktopConnectController.isSelfPeer("tv-host-2", "client-1", "host-1"))
+    }
+
+    @Test
+    fun hostPairingLinkEncodesLanEndpointPinAndFingerprint() {
+        val fp = "ab".repeat(32)
+        val link = AndroidConnectHost.buildPairingLink(
+            AndroidConnectHost.State(
+                enabled = true,
+                running = true,
+                port = ConnectProtocol.DEFAULT_PORT,
+                localIp = "192.168.1.42",
+                deviceId = "tv-1",
+                deviceName = "Living Room TV",
+                pin = "482910",
+                identityFingerprint = fp,
+            ),
+        )
+        assertTrue(link != null && link.startsWith("bitchord-connect://pair?"))
+        val parsed = com.music.bitchord.data.connect.ConnectPairLink.parse(link!!)
+        assertEquals("192.168.1.42", parsed?.host)
+        assertEquals(ConnectProtocol.DEFAULT_PORT, parsed?.port)
+        assertEquals("482910", parsed?.pin)
+        assertEquals("tv-1", parsed?.deviceId)
+        assertEquals("Living Room TV", parsed?.deviceName)
+        assertEquals(fp, parsed?.fingerprint)
+    }
+
     private class UnsetDurationTimeline(private val count: Int) : Timeline() {
         override fun getWindowCount(): Int = count
         override fun getPeriodCount(): Int = count

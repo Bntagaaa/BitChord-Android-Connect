@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -331,6 +332,8 @@ internal fun TvTransport(
     lyricsAvailable: Boolean,
     lyricsOn: Boolean,
     upNextOpen: Boolean,
+    connectActive: Boolean,
+    connectLabel: String?,
     scrubberFocus: FocusRequester,
     onScrub: (Long) -> Unit,
     onSelectOnScrubber: () -> Unit,
@@ -338,6 +341,7 @@ internal fun TvTransport(
     onToggleLike: () -> Unit,
     onToggleLyrics: () -> Unit,
     onToggleUpNext: () -> Unit,
+    onCrossControl: () -> Unit,
     onMore: () -> Unit,
     upNext: @Composable () -> Unit,
 ) {
@@ -364,6 +368,16 @@ internal fun TvTransport(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!connectLabel.isNullOrBlank()) {
+                    Text(
+                        text = connectLabel,
+                        style = TvType.Caption,
+                        color = TvGlass.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 TvQualityLine(showStats = showStats, modifier = Modifier.padding(top = 6.dp))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(11.dp)) {
@@ -384,6 +398,12 @@ internal fun TvTransport(
                     contentDescription = "Up Next",
                     active = upNextOpen,
                     onClick = onToggleUpNext,
+                )
+                TvTransportButton(
+                    icon = Icons.Rounded.Devices,
+                    contentDescription = "Cross Control",
+                    active = connectActive,
+                    onClick = onCrossControl,
                 )
                 TvTransportButton(
                     icon = Icons.Rounded.MoreHoriz,

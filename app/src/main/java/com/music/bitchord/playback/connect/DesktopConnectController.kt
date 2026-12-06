@@ -70,16 +70,18 @@ data class SavedDesktopDevice(
     val pairedClientId: String? = null,
     val identityFingerprint: String = "",
     val protocolVersion: Int = 1,
+    val platform: String = "pc",
 ) {
     val requiresRepair: Boolean
         get() = protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION || identityFingerprint.isBlank()
 }
 
 /**
- * Discovery, pairing, and connection state for BitChord PC LAN Connect.
+ * Discovery, pairing, and connection state for BitChord LAN Cross Control
+ * (controlling BitChord PC, TV, or other Android devices on the local network).
  *
- * Mirrors [CastController]'s role for desktop receivers on the same Wi-Fi (discovered via
- * Android's [NsdManager]) or reached manually by IP/Tailscale.
+ * Mirrors [CastController]'s role for LAN receivers on the same Wi-Fi (discovered via
+ * Android's [NsdManager] and UDP broadcast) or reached manually by IP/Tailscale.
  */
 object DesktopConnectController {
     private const val TAG = "BitChordConnect"
@@ -89,16 +91,26 @@ object DesktopConnectController {
     private const val KEY_SAVED_DEVICES = "saved_devices_v1"
 
     /**
-     * The PC this phone was last controlling as its output. Kept across a
-     * service restart (swiping the app away kills the service, the PC keeps
+     * The peer this device was last controlling as its output. Kept across a
+     * service restart (swiping the app away kills the service, the peer keeps
      * playing) so the next launch reattaches to it straight away instead of
-     * showing the phone's own stale, paused queue. Cleared only when the user
-     * disconnects or forgets that PC.
+     * showing this device's own stale, paused queue. Cleared only when the user
+     * disconnects or forgets that peer.
      */
     private const val KEY_LAST_OUTPUT = "last_output_device_id"
 
-    /** How long a play pressed during a restore waits for the PC before playing here instead. */
+    /** How long a play pressed during a restore waits for the peer before playing here instead. */
     private const val RESTORE_TIMEOUT_MS = 8_000L
+
+    internal fun isSelfPeer(peerId: String, localClientId: String, localHostDeviceId: String): Boolean =
+        peerId.isNotBlank() && (peerId == localClientId || (localHostDeviceId.isNotBlank() && peerId == localHostDeviceId))
+
+    internal fun isSupportedRemotePlatform(platform: String): Boolean =
+        platform.isBlank() ||
+            platform.equals("pc", ignoreCase = true) ||
+            platform.equals("android", ignoreCase = true) ||
+            platform.equals("tv", ignoreCase = true) ||
+            platform.equals("android-tv", ignoreCase = true)
 
     data class Device(
         val id: String,
@@ -111,6 +123,7 @@ object DesktopConnectController {
         val connected: Boolean,
         val requiresRepair: Boolean = false,
         val shortFingerprint: String = "",
+        val platform: String = "pc",
     )
 
     data class State(
@@ -135,6 +148,7 @@ object DesktopConnectController {
         val serviceName: String,
         val identityFingerprint: String = "",
         val protocolVersion: Int = ConnectProtocol.VERSION,
+        val platform: String = "pc",
     )
 
     private val json = Json {
@@ -429,8 +443,8 @@ object DesktopConnectController {
                 if (!ok) continue
                 val text = String(packet.data, packet.offset, packet.length, StandardCharsets.UTF_8)
                 val msg = runCatching { json.decodeFromString<ConnectDiscoveryPacket>(text) }.getOrNull() ?: continue
-                if (msg.deviceId == myId) continue
-                if (!msg.platform.equals("pc", ignoreCase = true)) continue
+                if (isSelfPeer(msg.deviceId, myId, AndroidConnectHost.state.value.deviceId)) continue
+                if (!isSupportedRemotePlatform(msg.platform)) continue
                 val senderIp = packet.address?.hostAddress ?: continue
                 val port = msg.port.takeIf { it in 1..65535 } ?: continue
                 registerDiscoveredPeer(
@@ -441,6 +455,7 @@ object DesktopConnectController {
                     serviceName = "udp-${msg.deviceId}",
                     identityFingerprint = ConnectPairLink.normalizeFingerprint(msg.identityFingerprint).orEmpty(),
                     protocolVersion = msg.protocolVersion,
+                    platform = msg.platform.ifBlank { "pc" },
                 )
             }
         }
@@ -842,6 +857,7 @@ object DesktopConnectController {
                 lastConnectedMs = System.currentTimeMillis(),
                 identityFingerprint = hs.hostFingerprint,
                 protocolVersion = ConnectProtocol.VERSION,
+                platform = hs.hostHello.platform.ifBlank { "pc" },
             )
             hs.session.close(CloseReason(CloseReason.Codes.NORMAL, "paired"))
         }
@@ -858,8 +874,8 @@ object DesktopConnectController {
         } ?: return
         val port = info.port.takeIf { it in 1..65535 } ?: return
         val attrs = runCatching { info.attributes }.getOrDefault(emptyMap())
-        val platform = attrs["platform"]?.decodeToString()?.trim().orEmpty()
-        if (platform.isNotEmpty() && !platform.equals("pc", ignoreCase = true)) return
+        var platform = attrs["platform"]?.decodeToString()?.trim().orEmpty()
+        if (!isSupportedRemotePlatform(platform)) return
         var id = attrs["id"]?.decodeToString()?.trim().orEmpty()
         var name = attrs["name"]?.decodeToString()?.trim().orEmpty()
         var fp = ConnectPairLink.normalizeFingerprint(attrs["fp"]?.decodeToString()).orEmpty()
@@ -872,13 +888,15 @@ object DesktopConnectController {
                 if (res.status.isSuccess()) json.decodeFromString<ConnectHostInfo>(res.bodyAsText()) else null
             }.getOrNull()
             if (hostInfo != null) {
-                if (!hostInfo.platform.equals("pc", ignoreCase = true)) return
+                if (!isSupportedRemotePlatform(hostInfo.platform)) return
+                platform = hostInfo.platform
                 id = hostInfo.deviceId
                 name = hostInfo.deviceName
                 fp = ConnectPairLink.normalizeFingerprint(hostInfo.identityFingerprint).orEmpty()
                 version = hostInfo.protocolVersion
             }
         }
+        if (isSelfPeer(id, getOrCreateClientId(), AndroidConnectHost.state.value.deviceId)) return
         if (id.isEmpty()) id = "$host:$port"
         if (name.isEmpty()) name = info.serviceName
 
@@ -890,6 +908,7 @@ object DesktopConnectController {
             serviceName = info.serviceName,
             identityFingerprint = fp,
             protocolVersion = version,
+            platform = platform.ifBlank { "pc" },
         )
     }
 
@@ -901,7 +920,9 @@ object DesktopConnectController {
         serviceName: String,
         identityFingerprint: String = "",
         protocolVersion: Int = ConnectProtocol.VERSION,
+        platform: String = "pc",
     ) {
+        if (isSelfPeer(id, getOrCreateClientId(), AndroidConnectHost.state.value.deviceId)) return
         // Do NOT overwrite savedDevices[id] host/port from unauthenticated discovery;
         // candidate endpoints are verified cryptographically during the v2 handshake.
         synchronized(lock) {
@@ -913,6 +934,7 @@ object DesktopConnectController {
                 serviceName = serviceName,
                 identityFingerprint = identityFingerprint,
                 protocolVersion = protocolVersion,
+                platform = platform,
             )
         }
         publishDevices()
@@ -936,7 +958,7 @@ object DesktopConnectController {
                     if (!infoRes.status.isSuccess()) return@runCatching
                     val info = json.decodeFromString<ConnectHostInfo>(infoRes.bodyAsText())
                     if (info.deviceId != saved.deviceId) return@runCatching
-                    if (!info.platform.equals("pc", ignoreCase = true)) return@runCatching
+                    if (!isSupportedRemotePlatform(info.platform)) return@runCatching
                     if (info.protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION) return@runCatching
                     val infoFp = ConnectPairLink.normalizeFingerprint(info.identityFingerprint).orEmpty()
                     if (infoFp.isNotBlank() && !ConnectCrypto.constantTimeEquals(infoFp, saved.identityFingerprint)) {
@@ -950,6 +972,7 @@ object DesktopConnectController {
                         serviceName = "saved-${saved.deviceId}",
                         identityFingerprint = saved.identityFingerprint,
                         protocolVersion = info.protocolVersion,
+                        platform = info.platform.ifBlank { saved.platform },
                     )
 
                     // 2. Only open an authenticated v2 probe session when phone is idle and eligible to auto-attach
@@ -1102,6 +1125,7 @@ object DesktopConnectController {
                     connected = currentState.connectedDeviceId == d.id,
                     requiresRepair = saved?.requiresRepair == true,
                     shortFingerprint = if (fp.isNotBlank()) ConnectCrypto.formatShortFingerprint(fp) else "",
+                    platform = d.platform.ifBlank { saved?.platform ?: "pc" },
                 )
             }
             for (s in savedDevices.values) {
@@ -1119,6 +1143,7 @@ object DesktopConnectController {
                         shortFingerprint = if (s.identityFingerprint.isNotBlank()) {
                             ConnectCrypto.formatShortFingerprint(s.identityFingerprint)
                         } else "",
+                        platform = s.platform,
                     )
                 }
             }
@@ -1144,12 +1169,14 @@ object DesktopConnectController {
     private fun deviceDisplayName(): String {
         val model = Build.MODEL?.trim().orEmpty()
         val brand = Build.MANUFACTURER?.trim().orEmpty()
-        return when {
-            model.isBlank() -> "Android Phone"
+        val base = when {
+            model.isBlank() -> if (AndroidConnectHost.isTvBuild) "Android TV" else "Android Phone"
             brand.isNotBlank() && !model.startsWith(brand, ignoreCase = true) ->
                 "${brand.replaceFirstChar(Char::uppercase)} $model"
             else -> model
-        }.take(60)
+        }
+        val labeled = if (AndroidConnectHost.isTvBuild && !base.contains("TV", ignoreCase = true)) "$base TV" else base
+        return labeled.take(60)
     }
 
     private fun loadSavedDevicesLocked(raw: String) {

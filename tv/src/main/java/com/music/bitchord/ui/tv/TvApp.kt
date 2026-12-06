@@ -252,6 +252,10 @@ fun TvApp(
         if (pendingUpdate != null && !updateDismissed && !isRunningSetup && !showAccountDialog) {
             TvUpdateDialog(update = pendingUpdate, onDismiss = { updateDismissed = true })
         }
+
+        if (!isRunningSetup) {
+            com.music.bitchord.ui.tv.dialogs.TvConnectPairApprovalDialog()
+        }
     }
 }
 
