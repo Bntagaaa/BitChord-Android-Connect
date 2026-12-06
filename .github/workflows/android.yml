@@ -2,8 +2,12 @@ name: Android Release APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, security/cross-control-v2]
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build-prod-release:
@@ -37,8 +41,8 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
-    - name: Build Signed Prod Release APK
-      run: ./gradlew assembleProdRelease
+    - name: Build Signed Phone (+ Wear OS) Prod Release APK
+      run: ./gradlew :app:assembleProdRelease
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
@@ -46,7 +50,7 @@ jobs:
         name: bitchord-prod-release-signed
         path: app/build/outputs/apk/prod/release/*.apk
 
-    # Built by the same assembleProdRelease, with the same key. The watch app
+    # Built by :app:assembleProdRelease, with the same key. The watch app
     # only pairs with a phone app signed by the same key, so a prod watch APK
     # for these phone builds can only come from here, never a local build.
     - name: Upload Wear OS APK Artifact
@@ -55,11 +59,43 @@ jobs:
         name: bitchord-wear-prod-release-signed
         path: wearos/build/outputs/apk/prod/release/*.apk
 
-    # The same assembleProdRelease builds the TV app too, with the same key, so
-    # release TV APKs come from this run instead of a local machine.
-    - name: Upload Android TV APK Artifact
+    - name: Download the previous signed phone APK
+      if: github.ref_name == 'security/cross-control-v2'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        baseline=47500935882
+        artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$baseline/artifacts" \
+          --jq '.artifacts[] | select(.name == "bitchord-prod-release-signed" and .expired == false) | .id')
+        if [[ -z "$artifact" ]]; then
+          baseline=$(gh run list --workflow android.yml --branch "$GITHUB_REF_NAME" --status success \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+        fi
+        if [[ -n "$baseline" ]]; then
+          gh run download "$baseline" -n bitchord-prod-release-signed -D previous-signed-apk
+        fi
+
+    - name: Enable KVM for Android startup validation
+      if: github.ref_name == 'security/cross-control-v2'
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
+    - name: Validate minified APK startup, port fallback, and upgrade
+      if: github.ref_name == 'security/cross-control-v2'
+      uses: reactivecircus/android-emulator-runner@v2
+      with:
+        api-level: 35
+        arch: x86_64
+        disable-animations: true
+        script: bash .github/scripts/android-startup-smoke.sh
+
+    - name: Upload startup logs
+      if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: bitchord-tv-prod-release-signed
-        path: tv/build/outputs/apk/prod/release/*.apk
-        if-no-files-found: error
+        name: android-startup-logcat
+        path: android-startup-*.log
+        if-no-files-found: ignore
