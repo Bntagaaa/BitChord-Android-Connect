@@ -543,7 +543,7 @@ class DesktopConnectPlayback(
         }
     }
 
-    private fun onWelcomeMain(device: SavedDesktopDevice, frame: ConnectServerFrame) {
+    internal fun onWelcomeMain(device: SavedDesktopDevice, frame: ConnectServerFrame) {
         val player = localPlayer()
         val wasPlayingLocal = player != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
             player.currentMediaItem != null
@@ -567,7 +567,7 @@ class DesktopConnectPlayback(
         }
 
         val pcHasTrack = frame.state?.track != null
-        when {
+        val sentQueueLoad = when {
             wasPlayingLocal && player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Spotify-Connect handoff: phone was playing -> transfer playback & queue to PC.
                 sendQueueLoad(player, localIdx, localPos, play = true)
@@ -580,11 +580,16 @@ class DesktopConnectPlayback(
                 val queueToAdopt = frame.queue?.takeIf { it.items.isNotEmpty() }
                     ?: ConnectQueueState(seq = s.queueSeq, index = 0, items = listOfNotNull(s.track))
                 adoptRemoteQueueIntoPhone(queueToAdopt, s.track?.videoId, s.positionMs)
+                false
             }
             player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Phone was paused with a loaded track and PC was empty -> mirror it onto PC paused.
                 sendQueueLoad(player, localIdx, localPos, play = false)
             }
+            else -> false
+        }
+        if (frame.controlsPeer && !sentQueueLoad) {
+            sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_CLAIM_OUTPUT))
         }
 
         sink?.onRemoteRouteChanged()
@@ -684,13 +689,13 @@ class DesktopConnectPlayback(
 
     // ---- Outbound helpers -------------------------------------------------------
 
-    private fun sendQueueLoad(player: Player, index: Int, positionMs: Long, play: Boolean) {
-        if (index !in 0 until player.mediaItemCount) return
+    private fun sendQueueLoad(player: Player, index: Int, positionMs: Long, play: Boolean): Boolean {
+        if (index !in 0 until player.mediaItemCount) return false
         val currentItem = player.getMediaItemAt(index)
         val currentSong = currentItem.toSong()
         if (isLocalOnlySong(currentSong)) {
             say("Local phone files cannot be played on PC")
-            return
+            return false
         }
         // Build a centered window around `index` (up to MAX_QUEUE_ITEMS), skipping local-only files.
         val windowStart = (index - 10).coerceAtLeast(0)
@@ -706,7 +711,7 @@ class DesktopConnectPlayback(
                 durationMs = if (i == index) player.duration.takeIf { it > 0L } else null,
             )
         }
-        if (tracks.isEmpty()) return
+        if (tracks.isEmpty()) return false
 
         wantsPlay = play
         loading = true
@@ -728,6 +733,7 @@ class DesktopConnectPlayback(
         )
         sink?.onRemotePlaybackChanged()
         onChanged()
+        return true
     }
 
     private fun buildConnectTracks(player: Player, fromIndex: Int, maxCount: Int): List<ConnectTrack> {
@@ -741,7 +747,13 @@ class DesktopConnectPlayback(
         return out
     }
 
+    internal var controlSenderOverride: ((ConnectClientFrame) -> Unit)? = null
+
     private fun sendControl(frame: ConnectClientFrame) {
+        controlSenderOverride?.let { override ->
+            override(frame)
+            return
+        }
         scope.launch(Dispatchers.IO) {
             sendFrame(frame)
         }
