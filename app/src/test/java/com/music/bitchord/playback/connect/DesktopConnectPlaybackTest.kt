@@ -274,6 +274,123 @@ class DesktopConnectPlaybackTest {
         assertTrue(sentFrames.isEmpty())
     }
 
+    @Test
+    fun restoreInterceptsLocalPlayAndAdoptsPlayingLaptopWithoutDoublePlay() {
+        val sentFrames = mutableListOf<ConnectClientFrame>()
+        val playback = DesktopConnectPlayback(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            localPlayer = { null },
+            onChanged = {},
+            say = {},
+        ).apply {
+            controlSenderOverride = { sentFrames += it }
+        }
+        val device = SavedDesktopDevice(
+            deviceId = "pc-restore-playing",
+            name = "My Laptop",
+            host = "192.168.1.20",
+            port = ConnectProtocol.DEFAULT_PORT,
+            token = "tok",
+        )
+
+        playback.beginRestore(8_000L)
+        assertTrue(playback.restoring)
+        assertTrue(playback.interceptLocalPlay())
+
+        val frame = ConnectServerFrame(
+            type = ConnectProtocol.FRAME_WELCOME,
+            deviceId = device.deviceId,
+            deviceName = device.name,
+            state = ConnectPlaybackState(
+                seq = 5L,
+                track = ConnectTrack(videoId = "vid-live", title = "Live Track", artist = "Artist", durationMs = 200_000L),
+                isPlaying = true,
+                positionMs = 45_000L,
+                durationMs = 200_000L,
+            ),
+        )
+        playback.onWelcomeMain(device, frame)
+
+        assertFalse(playback.restoring)
+        assertTrue(playback.active)
+        assertTrue(playback.playWhenReady)
+        assertTrue(playback.isPlaying)
+        assertTrue(sentFrames.isEmpty())
+        assertFalse(playback.interceptLocalPlay())
+    }
+
+    @Test
+    fun restoreWithDeferredPlayResumesPausedLaptopOnWelcome() {
+        val sentFrames = mutableListOf<ConnectClientFrame>()
+        val playback = DesktopConnectPlayback(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            localPlayer = { null },
+            onChanged = {},
+            say = {},
+        ).apply {
+            controlSenderOverride = { sentFrames += it }
+        }
+        val device = SavedDesktopDevice(
+            deviceId = "pc-restore-paused",
+            name = "My Laptop",
+            host = "192.168.1.21",
+            port = ConnectProtocol.DEFAULT_PORT,
+            token = "tok",
+        )
+
+        playback.beginRestore(8_000L)
+        assertTrue(playback.interceptLocalPlay())
+
+        val frame = ConnectServerFrame(
+            type = ConnectProtocol.FRAME_WELCOME,
+            deviceId = device.deviceId,
+            deviceName = device.name,
+            controlsPeer = true,
+            state = ConnectPlaybackState(
+                seq = 6L,
+                track = ConnectTrack(videoId = "vid-paused", title = "Paused Track", artist = "Artist", durationMs = 190_000L),
+                isPlaying = false,
+                positionMs = 30_000L,
+                durationMs = 190_000L,
+            ),
+        )
+        playback.onWelcomeMain(device, frame)
+
+        assertTrue(playback.active)
+        assertTrue(playback.playWhenReady)
+        assertEquals(
+            listOf(ConnectProtocol.ACTION_CLAIM_OUTPUT, ConnectProtocol.ACTION_PLAY),
+            sentFrames.map { it.action },
+        )
+    }
+
+    @Test
+    fun detachClearsLiveConnectionStateSoNextServiceCanRestore() {
+        val playback = DesktopConnectPlayback(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            localPlayer = { null },
+            onChanged = {},
+            say = {},
+        )
+        val device = SavedDesktopDevice(
+            deviceId = "pc-detach-test",
+            name = "My Laptop",
+            host = "192.168.1.22",
+            port = ConnectProtocol.DEFAULT_PORT,
+            token = "tok",
+            identityFingerprint = "a".repeat(64),
+            protocolVersion = ConnectProtocol.VERSION,
+        )
+
+        DesktopConnectController.attach(playback)
+        DesktopConnectController.onConnected(device, device.name)
+        assertTrue(DesktopConnectController.state.value.connected)
+
+        DesktopConnectController.detach(playback)
+        assertFalse(DesktopConnectController.state.value.connected)
+        assertFalse(DesktopConnectController.state.value.connecting)
+    }
+
     private class UnsetDurationTimeline(private val count: Int) : Timeline() {
         override fun getWindowCount(): Int = count
         override fun getPeriodCount(): Int = count

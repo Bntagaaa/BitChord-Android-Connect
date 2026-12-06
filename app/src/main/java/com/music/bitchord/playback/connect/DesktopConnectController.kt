@@ -18,6 +18,8 @@ import com.music.bitchord.data.connect.ConnectSecureChannel
 import com.music.bitchord.data.connect.ConnectV2AuthRequest
 import com.music.bitchord.data.connect.HostIdentityMismatchException
 import com.music.bitchord.data.connect.ProtocolIncompatibleException
+import com.music.bitchord.data.connect.CrossControlConnectionState
+import com.music.bitchord.data.connect.canRestoreRemoteOutput
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.wear.WearBridge
 import io.ktor.client.HttpClient
@@ -85,6 +87,18 @@ object DesktopConnectController {
     private const val PREFS_SECURE_NAME = "bitchord_desktop_connect_secure"
     private const val KEY_CLIENT_ID = "client_id"
     private const val KEY_SAVED_DEVICES = "saved_devices_v1"
+
+    /**
+     * The PC this phone was last controlling as its output. Kept across a
+     * service restart (swiping the app away kills the service, the PC keeps
+     * playing) so the next launch reattaches to it straight away instead of
+     * showing the phone's own stale, paused queue. Cleared only when the user
+     * disconnects or forgets that PC.
+     */
+    private const val KEY_LAST_OUTPUT = "last_output_device_id"
+
+    /** How long a play pressed during a restore waits for the PC before playing here instead. */
+    private const val RESTORE_TIMEOUT_MS = 8_000L
 
     data class Device(
         val id: String,
@@ -160,6 +174,10 @@ object DesktopConnectController {
     @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var playback: DesktopConnectPlayback? = null
     @Volatile private var started = false
+    @Volatile private var lastOutputDeviceId: String? = null
+
+    /** The playback instance a restore was already attempted for: once per service life. */
+    @Volatile private var restoredFor: DesktopConnectPlayback? = null
 
     private val startupLog = java.util.logging.Logger.getLogger(TAG)
     private var startup: Job? = null
@@ -176,6 +194,8 @@ object DesktopConnectController {
                     val raw = store.getString(KEY_SAVED_DEVICES, null).orEmpty()
                     synchronized(lock) {
                         loadSavedDevicesLocked(raw)
+                        lastOutputDeviceId = store.getString(KEY_LAST_OUTPUT, null)
+                            ?.takeIf { it in savedDevices }
                         prefs = store
                         appContext = app
                         started = true
@@ -185,10 +205,12 @@ object DesktopConnectController {
                 } catch (failure: Exception) {
                     startupLog.log(java.util.logging.Level.WARNING, "Cross Control client could not initialize", failure)
                     _state.update { it.copy(error = "Cross Control secure setup failed. Reopen settings to retry.") }
+                    withContext(Dispatchers.Main) { playback?.endRestore(connected = false) }
                     return@launch
                 } catch (failure: LinkageError) {
                     startupLog.log(java.util.logging.Level.WARNING, "Cross Control client is unavailable on this Android runtime", failure)
                     _state.update { it.copy(error = "Cross Control is unavailable on this Android device.") }
+                    withContext(Dispatchers.Main) { playback?.endRestore(connected = false) }
                     return@launch
                 }
 
@@ -202,6 +224,7 @@ object DesktopConnectController {
                 }
                 _state.update { it.copy(initialized = true, error = null) }
                 publishDevices()
+                withContext(Dispatchers.Main) { maybeRestoreLastOutput() }
                 while (isActive) {
                     if (playback != null && !_state.value.connected) probeSavedDevices()
                     kotlinx.coroutines.delay(4000L)
@@ -212,11 +235,95 @@ object DesktopConnectController {
 
     fun attach(target: DesktopConnectPlayback) {
         playback = target
+        if (!started) {
+            // Whether this phone was controlling a PC is not known until the
+            // saved devices load; until then a play must not start the phone's
+            // own copy of a song the PC may still be playing.
+            target.beginRestore(RESTORE_TIMEOUT_MS)
+        } else {
+            maybeRestoreLastOutput()
+        }
         probeSavedDevices()
     }
 
     fun detach(target: DesktopConnectPlayback) {
-        if (playback === target) playback = null
+        if (playback === target) {
+            playback = null
+            if (restoredFor === target) restoredFor = null
+            // A service teardown drops the WebSocket without pausing the PC,
+            // so clear the live connection state (keeping lastOutputDeviceId)
+            // so the next service instance in a warm process knows to reconnect.
+            if (_state.value.connected || _state.value.connecting) {
+                _state.update {
+                    it.copy(
+                        connectedDeviceId = null,
+                        connectedName = null,
+                        connectingDeviceId = null,
+                    )
+                }
+                publishDevices()
+            }
+        } else if (restoredFor === target) {
+            restoredFor = null
+        }
+    }
+
+    /**
+     * Called when our own UI reconnects to the MediaSession (for example after
+     * the app was closed or backgrounded and reopened). If the WebSocket dropped
+     * while the service stayed alive, immediately restore the last PC output
+     * instead of waiting for the 4-second probe loop.
+     */
+    fun onAppForegrounded() {
+        val target = playback ?: return
+        if (!started || target.active || _state.value.connected || _state.value.connecting) return
+        if (lastOutputDeviceId != null) {
+            restoredFor = null
+            maybeRestoreLastOutput()
+        }
+        probeSavedDevices()
+    }
+
+    /**
+     * Reattaches to the PC this phone was controlling before its service went
+     * away, without waiting for the periodic probe (which needs the PC to
+     * report it is playing and the phone to stay idle the whole time). Runs
+     * on the main thread, once per playback instance.
+     */
+    private fun maybeRestoreLastOutput() {
+        val target = playback ?: return
+        if (!started || restoredFor === target) return
+        restoredFor = target
+        val deviceId = lastOutputDeviceId
+        val device = deviceId?.let { synchronized(lock) { savedDevices[it] } }
+        val state = _state.value
+        val eligible = device != null && !device.requiresRepair && canRestoreRemoteOutput(
+            savedOutputId = deviceId,
+            autoReconnect = true,
+            connectionState = when {
+                state.connected -> CrossControlConnectionState.CONNECTED
+                state.connecting -> CrossControlConnectionState.CONNECTING
+                else -> CrossControlConnectionState.DISCONNECTED
+            },
+            locallyBusy = target.locallyBusy() || CastController.state.value.casting || WearBridge.watchOutput.value.active,
+            hasIncomingController = AndroidConnectHost.state.value.connectedClientsCount > 0,
+        )
+        if (!eligible) {
+            target.endRestore(connected = false)
+            return
+        }
+        target.beginRestore(RESTORE_TIMEOUT_MS)
+        connect(deviceId)
+    }
+
+    private fun rememberLastOutput(deviceId: String?) {
+        lastOutputDeviceId = deviceId
+        val store = prefs ?: return
+        runCatching {
+            store.edit().apply {
+                if (deviceId == null) remove(KEY_LAST_OUTPUT) else putString(KEY_LAST_OUTPUT, deviceId)
+            }.apply()
+        }
     }
 
     /**
@@ -488,6 +595,8 @@ object DesktopConnectController {
     }
 
     fun disconnect(resumeHere: Boolean) {
+        rememberLastOutput(null)
+        playback?.endRestore(connected = false)
         if (resumeHere && playback?.active == true) {
             playback?.disconnect(true)
             return
@@ -505,6 +614,7 @@ object DesktopConnectController {
     }
 
     fun forgetDevice(deviceId: String) {
+        if (lastOutputDeviceId == deviceId) rememberLastOutput(null)
         if (_state.value.connectedDeviceId == deviceId || _state.value.connectingDeviceId == deviceId) {
             playback?.disconnect(resumeHere = false)
         }
@@ -632,6 +742,7 @@ object DesktopConnectController {
     }
 
     internal fun onConnected(device: SavedDesktopDevice, liveName: String?) {
+        rememberLastOutput(device.deviceId)
         val resolvedName = liveName?.takeIf { it.isNotBlank() } ?: device.name
         synchronized(lock) {
             // Handshake verified pinned identity: safe to persist verified host/port/name.
@@ -654,6 +765,7 @@ object DesktopConnectController {
 
     internal fun onDisconnected(errorMessage: String? = null, unauthorizedDeviceId: String? = null) {
         if (unauthorizedDeviceId != null) {
+            if (lastOutputDeviceId == unauthorizedDeviceId) rememberLastOutput(null)
             synchronized(lock) {
                 savedDevices.remove(unauthorizedDeviceId)
                 persistSavedDevicesLocked()
@@ -843,7 +955,9 @@ object DesktopConnectController {
                     // 2. Only open an authenticated v2 probe session when phone is idle and eligible to auto-attach
                     val eligibleForAutoAttach = withContext(Dispatchers.Main) {
                         playback?.canAutoAttach() == true && !_state.value.connected &&
-                            !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
+                            !_state.value.connecting && !CastController.state.value.casting &&
+                            !WearBridge.watchOutput.value.active &&
+                            AndroidConnectHost.state.value.connectedClientsCount == 0
                     }
                     if (!eligibleForAutoAttach) return@runCatching
 
@@ -881,9 +995,15 @@ object DesktopConnectController {
                         }
                     }
                     if (isPlaying) withContext(Dispatchers.Main) {
-                        if (playback?.canAutoAttach() == true && !_state.value.connected &&
-                            !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
-                        ) connect(saved.deviceId)
+                        val target = playback
+                        if (target?.canAutoAttach() == true && !_state.value.connected &&
+                            !_state.value.connecting && !CastController.state.value.casting &&
+                            !WearBridge.watchOutput.value.active &&
+                            AndroidConnectHost.state.value.connectedClientsCount == 0
+                        ) {
+                            target.beginRestore(RESTORE_TIMEOUT_MS)
+                            connect(saved.deviceId)
+                        }
                     }
                 }
             }

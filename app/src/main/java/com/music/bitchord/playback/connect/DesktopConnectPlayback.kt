@@ -146,6 +146,56 @@ class DesktopConnectPlayback(
 
     fun canAutoAttach(): Boolean = !active && activeDevice == null && localPlayer()?.playWhenReady == false
 
+    /** The phone is already playing on its own: not a moment to take it over for a PC. */
+    fun locallyBusy(): Boolean = localPlayer()?.playWhenReady == true
+
+    // ---- Restore after a service restart ---------------------------------------
+    //
+    // Swiping the app away kills the service but not the PC's playback. Until
+    // the new service has reattached, the phone shows its own restored queue,
+    // paused, and a Play there used to start the song locally on top of the
+    // PC's (and, the phone now being busy, keep it from ever reattaching).
+    // While a restore is pending that Play is held instead, then handed to the
+    // PC once connected, or played here if the PC never answers.
+
+    private var restoreDeadline = 0L
+    private var deferredLocalPlay = false
+    private val restoreTimeout = Runnable { if (!active) endRestore(connected = false) }
+
+    val restoring: Boolean
+        get() = !active && restoreDeadline != 0L && SystemClock.elapsedRealtime() < restoreDeadline
+
+    fun beginRestore(timeoutMs: Long) {
+        main.removeCallbacks(restoreTimeout)
+        restoreDeadline = SystemClock.elapsedRealtime() + timeoutMs
+        main.postDelayed(restoreTimeout, timeoutMs)
+    }
+
+    /**
+     * Ends the restore window. Returns whether a Play was held during it; when
+     * the PC was not reached, that Play is carried out here instead.
+     */
+    fun endRestore(connected: Boolean): Boolean {
+        if (restoreDeadline == 0L) return false
+        restoreDeadline = 0L
+        main.removeCallbacks(restoreTimeout)
+        val deferred = deferredLocalPlay
+        deferredLocalPlay = false
+        if (!connected && deferred) {
+            localPlayer()?.takeIf { it.mediaItemCount > 0 }?.let { player ->
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.play()
+            }
+        }
+        return deferred
+    }
+
+    override fun interceptLocalPlay(): Boolean {
+        if (!restoring) return false
+        deferredLocalPlay = true
+        return true
+    }
+
     fun connectTo(device: SavedDesktopDevice) {
         disconnectInternal(resumeHere = false, notifyController = false)
         activeDevice = device
@@ -255,6 +305,7 @@ class DesktopConnectPlayback(
                     main.post {
                         if (connectionGeneration == routeGeneration) {
                             teardownLocal(resumeHere = false)
+                            endRestore(connected = false)
                             DesktopConnectController.onDisconnected(
                                 errorMessage = disconnectError,
                                 unauthorizedDeviceId = unauthorizedId,
@@ -271,6 +322,9 @@ class DesktopConnectPlayback(
     }
 
     fun release() {
+        restoreDeadline = 0L
+        deferredLocalPlay = false
+        main.removeCallbacks(restoreTimeout)
         disconnectInternal(resumeHere = false, notifyController = false)
     }
 
@@ -486,6 +540,12 @@ class DesktopConnectPlayback(
     }
 
     override fun onLocalStartedPlaying(player: Player) {
+        if (restoring) {
+            player.playWhenReady = false
+            player.pause()
+            deferredLocalPlay = true
+            return
+        }
         if (!active) return
         // Never allow audio out of the phone while PC is the active speaker.
         player.playWhenReady = false
@@ -544,19 +604,25 @@ class DesktopConnectPlayback(
     }
 
     internal fun onWelcomeMain(device: SavedDesktopDevice, frame: ConnectServerFrame) {
+        val deferredPlay = endRestore(connected = true)
         val player = localPlayer()
         val wasPlayingLocal = player != null && player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
             player.currentMediaItem != null
         val localPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val localIdx = player?.currentMediaItemIndex ?: -1
+        val pcHasTrack = frame.state?.track != null
 
-        active = true
         frame.queue?.let { remoteQueue = it }
         frame.state?.let { s ->
             remoteState = s
             lastAppliedSeq = s.seq
+            if (!wasPlayingLocal && pcHasTrack) {
+                wantsPlay = s.isPlaying || deferredPlay
+                loading = s.isLoading
+            }
             DesktopConnectController.onRemoteVolume(s.volume)
         }
+        active = true
         DesktopConnectController.onConnected(device, frame.deviceName)
 
         // Quiet the phone immediately so both devices never play together.
@@ -566,7 +632,7 @@ class DesktopConnectPlayback(
             player.stop()
         }
 
-        val pcHasTrack = frame.state?.track != null
+        var shouldResumeRemote = false
         val sentQueueLoad = when {
             wasPlayingLocal && player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Spotify-Connect handoff: phone was playing -> transfer playback & queue to PC.
@@ -575,21 +641,26 @@ class DesktopConnectPlayback(
             pcHasTrack -> {
                 // PC is already active (playing or paused) -> adopt PC's queue & mirror it on phone!
                 val s = frame.state!!
-                wantsPlay = s.isPlaying
+                wantsPlay = s.isPlaying || deferredPlay
                 loading = s.isLoading
                 val queueToAdopt = frame.queue?.takeIf { it.items.isNotEmpty() }
                     ?: ConnectQueueState(seq = s.queueSeq, index = 0, items = listOfNotNull(s.track))
                 adoptRemoteQueueIntoPhone(queueToAdopt, s.track?.videoId, s.positionMs)
+                shouldResumeRemote = deferredPlay && !s.isPlaying
                 false
             }
             player != null && localIdx in 0 until player.mediaItemCount -> {
-                // Phone was paused with a loaded track and PC was empty -> mirror it onto PC paused.
-                sendQueueLoad(player, localIdx, localPos, play = false)
+                // Phone was paused with a loaded track and PC was empty -> mirror it onto PC
+                // (playing immediately if the user tapped Play during restore).
+                sendQueueLoad(player, localIdx, localPos, play = deferredPlay)
             }
             else -> false
         }
         if (frame.controlsPeer && !sentQueueLoad) {
             sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_CLAIM_OUTPUT))
+        }
+        if (shouldResumeRemote) {
+            sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_PLAY))
         }
 
         sink?.onRemoteRouteChanged()

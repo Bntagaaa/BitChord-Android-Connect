@@ -9271,6 +9271,7 @@ class PlaybackService : MediaLibraryService() {
                 cast.play()
                 return
             }
+            if (cast.interceptLocalPlay()) return
             // Locked, this plays only here — the party carries on untouched and
             // this device rejoins it wherever it has got to. See
             // [PartySync.onLockedTransport], which owns that catch-up.
@@ -9336,6 +9337,7 @@ class PlaybackService : MediaLibraryService() {
                 if (playWhenReady) cast.play() else cast.pause()
                 return
             }
+            if (playWhenReady && cast.interceptLocalPlay()) return
             if (lockedTransport(playWhenReady)) return
             if (playWhenReady) onUserIntent() else onAutoMixInterruptingIntent()
             if (playWhenReady && deferPlayToParty()) return
@@ -9580,6 +9582,9 @@ class PlaybackService : MediaLibraryService() {
                 )
             ) {
                 return MediaSession.ConnectionResult.reject()
+            }
+            if (controller.packageName == packageName) {
+                DesktopConnectController.onAppForegrounded()
             }
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
