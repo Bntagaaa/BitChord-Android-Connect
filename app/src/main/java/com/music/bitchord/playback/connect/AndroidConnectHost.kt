@@ -22,6 +22,7 @@ import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
 import com.music.bitchord.data.connect.ConnectServerFrame
 import com.music.bitchord.data.connect.ConnectTrack
+import com.music.bitchord.data.connect.CrossControlLog
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.fromWireRepeat
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.isLocalOnlySong
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toAndroidSong
@@ -52,6 +53,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,6 +71,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -113,6 +116,8 @@ object AndroidConnectHost {
     private const val MAX_HTTP_BODY_BYTES = 16_384
     private const val MAX_WS_FRAME_BYTES = 262_144L
 
+    data class ConnectedController(val sessionId: String, val deviceId: String?, val name: String)
+
     data class State(
         val running: Boolean = false,
         val port: Int = ConnectProtocol.DEFAULT_PORT,
@@ -120,15 +125,32 @@ object AndroidConnectHost {
         val deviceName: String = "",
         val pin: String = "",
         val connectedClientsCount: Int = 0,
+        val controllers: List<ConnectedController> = emptyList(),
     )
 
     private class ActiveSession(
+        val returnDeviceId: String?,
+        val handoff: com.music.bitchord.data.connect.IncomingOutputHandoff = com.music.bitchord.data.connect.IncomingOutputHandoff(),
         val sessionId: String,
+        val sessionEpoch: Long,
         val clientId: String,
         val clientName: String,
         val session: DefaultWebSocketServerSession,
         val sendMutex: Mutex = Mutex(),
-    )
+        private val recentCommandIds: LinkedHashSet<String> = LinkedHashSet(),
+    ) {
+        fun markCommandSeen(commandId: String?): Boolean {
+            if (commandId.isNullOrBlank()) return true
+            synchronized(recentCommandIds) {
+                if (!recentCommandIds.add(commandId)) return false
+                if (recentCommandIds.size > 64) {
+                    val first = recentCommandIds.firstOrNull()
+                    if (first != null) recentCommandIds.remove(first)
+                }
+                return true
+            }
+        }
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -145,9 +167,11 @@ object AndroidConnectHost {
     private val pendingApprovals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val stateSeq = AtomicLong(0L)
     private val queueSeq = AtomicLong(0L)
+    private val sessionEpochCounter = AtomicLong(0L)
 
     @Volatile private var appContext: Context? = null
     @Volatile private var prefs: SharedPreferences? = null
+    @Volatile private var startPlayback: (() -> Unit)? = null
     @Volatile private var playerProvider: (() -> ExoPlayer?)? = null
     @Volatile private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     @Volatile private var boundPort: Int = ConnectProtocol.DEFAULT_PORT
@@ -155,6 +179,8 @@ object AndroidConnectHost {
     @Volatile private var udpSocket: DatagramSocket? = null
     private var udpJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var starting = false
+    private var listenerGeneration = 0L
     @Volatile private var deviceId: String = ""
     @Volatile private var deviceName: String = "Android Phone"
     @Volatile private var currentPin: String = ""
@@ -168,9 +194,11 @@ object AndroidConnectHost {
     fun currentPort(): Int = boundPort
 
     @Synchronized
-    fun start(context: Context, player: () -> ExoPlayer?) {
+    fun start(context: Context, playOnSession: (() -> Unit)? = null, player: () -> ExoPlayer?) {
+        CrossControlLog.sink = { Log.d(TAG, it) }
         val app = context.applicationContext
         appContext = app
+        startPlayback = playOnSession ?: { player()?.play() }
         playerProvider = player
         if (prefs == null) {
             prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -179,34 +207,53 @@ object AndroidConnectHost {
             currentPin = loadOrCreatePin()
             loadPairedClients()
         }
-        if (server != null) return
+        if (server != null || starting) return
+        starting = true
+        val generation = ++listenerGeneration
 
         scope.launch {
             runCatching {
                 val (engine, actualPort) = startKtorServer(ConnectProtocol.DEFAULT_PORT)
-                server = engine
-                boundPort = actualPort
-                registerNsd(app, actualPort)
-                startUdpListener()
-                startHeartbeat()
-                _state.update {
-                    it.copy(
-                        running = true,
-                        port = actualPort,
-                        deviceId = deviceId,
-                        deviceName = deviceName,
-                        pin = currentPin,
-                    )
+                synchronized(this@AndroidConnectHost) {
+                    if (generation != listenerGeneration) {
+                        engine.stop(gracePeriodMillis = 0L, timeoutMillis = 250L)
+                        return@launch
+                    }
+                    server = engine
+                    boundPort = actualPort
+                    registerNsd(app, actualPort)
+                    startUdpListener()
+                    startHeartbeat()
+                    _state.update {
+                        it.copy(
+                            running = true,
+                            port = actualPort,
+                            deviceId = deviceId,
+                            deviceName = deviceName,
+                            pin = currentPin,
+                        )
+                    }
+                    starting = false
                 }
                 Log.i(TAG, "AndroidConnectHost listening on :$actualPort")
             }.onFailure { err ->
+                synchronized(this@AndroidConnectHost) { if (generation == listenerGeneration) starting = false }
                 Log.w(TAG, "Failed to start AndroidConnectHost", err)
             }
         }
     }
 
     @Synchronized
+    fun checkListener() {
+        val app = appContext ?: return
+        val player = playerProvider ?: return
+        if (server == null && !starting) start(app, startPlayback, player)
+    }
+
+    @Synchronized
     fun stop() {
+        ++listenerGeneration
+        starting = false
         heartbeatJob?.cancel()
         heartbeatJob = null
         stopUdpListener()
@@ -226,7 +273,18 @@ object AndroidConnectHost {
         if (running != null) {
             runCatching { running.stop(gracePeriodMillis = 200L, timeoutMillis = 800L) }
         }
-        _state.update { it.copy(running = false, connectedClientsCount = 0) }
+        startPlayback = null
+        playerProvider = null
+        _state.update { it.copy(running = false, connectedClientsCount = 0, controllers = emptyList()) }
+    }
+
+    private fun connectedControllers() = sessions.values.map { ConnectedController(it.sessionId, it.returnDeviceId, it.clientName) }
+
+    fun disconnectController(sessionId: String) {
+        val entry = sessions[sessionId] ?: return
+        scope.launch {
+            entry.session.close(CloseReason(CloseReason.Codes.NORMAL, "settings_disconnect"))
+        }
     }
 
     fun respondToPairRequest(requestId: String, allow: Boolean) {
@@ -275,10 +333,17 @@ object AndroidConnectHost {
         }
     }
 
-    private fun startKtorServer(
+    private suspend fun startKtorServer(
         port: Int,
     ): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
-        fun create(bindPort: Int) = embeddedServer(CIO, host = "0.0.0.0", port = bindPort) {
+        // CIO also reports bind failures from its background server job. Keep that job
+        // in a supervised scope so startSuspend can handle a collision without killing Android.
+        val reportServerFailure = CoroutineExceptionHandler { _, error ->
+            if (error !is BindException) Log.e(TAG, "Cross Control listener failed", error)
+        }
+        fun create(bindPort: Int) = scope.embeddedServer(
+            CIO, host = "0.0.0.0", port = bindPort, parentCoroutineContext = reportServerFailure,
+        ) {
             install(WebSockets) {
                 pingPeriodMillis = 15_000L
                 timeoutMillis = 30_000L
@@ -408,16 +473,42 @@ object AndroidConnectHost {
                             call.request.origin.remoteHost, receiverPort, bearer)
                     }
                     val sessionId = UUID.randomUUID().toString()
+                    val epoch = sessionEpochCounter.incrementAndGet()
                     val active = ActiveSession(
+                        returnDeviceId = DesktopConnectController.returnDevice(client.clientId, receiverId, pairedClient == null, call.request.origin.remoteHost),
                         sessionId = sessionId,
+                        sessionEpoch = epoch,
                         clientId = client.clientId,
                         clientName = client.clientName,
                         session = this,
                     )
+                    val staleSessions = sessions.values.filter { it.clientId == client.clientId }
+                    staleSessions.forEach { stale ->
+                        sessions.remove(stale.sessionId)
+                        CrossControlLog.record(
+                            CrossControlLog.CAT_SESSION,
+                            "Replaced stale session for ${client.clientName}",
+                            sessionId = stale.sessionId,
+                        )
+                        scope.launch {
+                            runCatching {
+                                stale.session.close(CloseReason(CloseReason.Codes.GOING_AWAY, "session_replaced"))
+                            }
+                        }
+                    }
                     sessions[sessionId] = active
-                    _state.update { it.copy(connectedClientsCount = sessions.size) }
+                    _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
+                    CrossControlLog.record(
+                        CrossControlLog.CAT_CONNECTION,
+                        "Inbound connection established from ${client.clientName}",
+                        sessionId = sessionId,
+                    )
                     try {
-                        val welcome = snapshotWelcomeFrame()
+                        active.handoff.begin(active.returnDeviceId != null && DesktopConnectController.state.value.connectedDeviceId == active.returnDeviceId)
+                        val welcome = snapshotWelcomeFrame(sessionId = sessionId, epoch = epoch).copy(
+                            canReturnOutput = active.returnDeviceId != null,
+                            controlsPeer = active.handoff.pending,
+                        )
                         sendFrame(active, welcome)
 
                         for (frame in incoming) {
@@ -433,25 +524,40 @@ object AndroidConnectHost {
                     } catch (e: Exception) {
                         Log.d(TAG, "ws session ended: ${e.message}")
                     } finally {
-                        sessions.remove(sessionId)
-                        _state.update { it.copy(connectedClientsCount = sessions.size) }
+                        if (sessions.remove(sessionId, active)) {
+                            _state.update { it.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
+                            CrossControlLog.record(
+                                CrossControlLog.CAT_SESSION,
+                                "Inbound session closed for ${client.clientName}",
+                                sessionId = sessionId,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        val engine = try {
-            create(port).also { it.start(wait = false) }
-        } catch (_: Exception) {
-            create(0).also { it.start(wait = false) }
+        suspend fun bind(bindPort: Int): Pair<EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>, Int> {
+            val listener = create(bindPort)
+            try {
+                listener.startSuspend(wait = false)
+                return listener to listener.engine.resolvedConnectors().single().port
+            } catch (error: Exception) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching { listener.stopSuspend(gracePeriodMillis = 0L, timeoutMillis = 500L) }
+                }
+                throw error
+            }
         }
-        val actualPort = runCatching {
-            kotlinx.coroutines.runBlocking { engine.engine.resolvedConnectors().firstOrNull()?.port }
-        }.getOrNull() ?: port
-        return engine to actualPort
+        return try {
+            bind(port)
+        } catch (_: BindException) {
+            Log.i(TAG, "Cross Control port $port already in use; requesting an available port")
+            bind(0)
+        }
     }
 
-    private suspend fun snapshotWelcomeFrame(): ConnectServerFrame =
+    private suspend fun snapshotWelcomeFrame(sessionId: String, epoch: Long): ConnectServerFrame =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
             main.post {
                 val now = System.currentTimeMillis()
@@ -460,14 +566,33 @@ object AndroidConnectHost {
                     deviceId = deviceId,
                     deviceName = deviceName,
                     serverMs = now,
-                    state = snapshotPlaybackState(now),
+                    state = snapshotPlaybackState(now, sessionId = sessionId, epoch = epoch),
                     queue = snapshotQueueState().copy(seq = queueSeq.get()),
+                    sessionId = sessionId,
+                    sessionEpoch = epoch,
+                    protocolVersion = ConnectProtocol.VERSION,
                 )
                 cont.resumeWith(Result.success(frame))
             }
         }
 
     private suspend fun handleClientMessage(active: ActiveSession, message: ConnectClientFrame) {
+        if (message.protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION) {
+            sendFrame(
+                active,
+                ConnectServerFrame(
+                    type = ConnectProtocol.FRAME_ERROR,
+                    error = "protocol_incompatible",
+                    message = "Incompatible Cross Control protocol version.",
+                    sessionId = active.sessionId,
+                    sessionEpoch = active.sessionEpoch,
+                ),
+            )
+            return
+        }
+        if (message.sessionId != null && message.sessionId != active.sessionId) return
+        if (message.sessionEpoch != null && message.sessionEpoch != active.sessionEpoch) return
+
         when (message.type) {
             ConnectProtocol.FRAME_PING -> {
                 sendFrame(
@@ -476,6 +601,8 @@ object AndroidConnectHost {
                         type = ConnectProtocol.FRAME_PONG,
                         clientMs = message.clientMs,
                         serverMs = System.currentTimeMillis(),
+                        sessionId = active.sessionId,
+                        sessionEpoch = active.sessionEpoch,
                     ),
                 )
             }
@@ -486,8 +613,10 @@ object AndroidConnectHost {
                         type = ConnectProtocol.FRAME_QUEUE,
                         serverMs = now,
                         queue = snapshotQueueState().copy(seq = queueSeq.get()),
+                        sessionId = active.sessionId,
+                        sessionEpoch = active.sessionEpoch,
                     )
-                    val sFrame = buildStateFrame(bumpSeq = false)
+                    val sFrame = buildStateFrame(bumpSeq = false, sessionId = active.sessionId, epoch = active.sessionEpoch)
                     scope.launch {
                         sendFrame(active, qFrame)
                         sendFrame(active, sFrame)
@@ -495,9 +624,55 @@ object AndroidConnectHost {
                 }
             }
             ConnectProtocol.FRAME_CONTROL -> {
-                kotlinx.coroutines.withContext(Dispatchers.Main) { handleControlMain(message) }
+                if (!active.markCommandSeen(message.commandId)) return
+                if (message.action == ConnectProtocol.ACTION_PLAY_ON_CONTROLLER) {
+                    val peer = active.returnDeviceId
+                    if (peer == null) {
+                        sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "no_return_route", commandId = message.commandId))
+                    } else {
+                        kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.connect(peer) }
+                    }
+                    return
+                }
+                if (!active.handoff.accepts(message.action, DesktopConnectController.remoteOutputSelected)) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "owner_changed", commandId = message.commandId))
+                    return
+                }
+                if (message.action == ConnectProtocol.ACTION_CLAIM_OUTPUT) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { DesktopConnectController.takeLocalOwnership() }
+                    return
+                }
+                val accepted = kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    val player = playerProvider?.invoke() ?: return@withContext false
+                    handleControlMain(message)
+                    when (message.action) {
+                        ConnectProtocol.ACTION_PLAY -> player.playWhenReady
+                        ConnectProtocol.ACTION_LOAD_QUEUE -> !message.tracks.isNullOrEmpty() && player.playWhenReady == (message.play != false)
+                        ConnectProtocol.ACTION_PAUSE -> !player.playWhenReady
+                        else -> true
+                    }
+                }
+                if (!accepted) {
+                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_ERROR, error = "command_rejected",
+                        message = "Phone playback could not apply the command.", commandId = message.commandId))
+                    return
+                }
+                if (message.commandId != null) {
+                    sendFrame(active, kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        buildStateFrame(true, active.sessionId, active.sessionEpoch).copy(commandId = message.commandId)
+                    })
+                }
                 if (message.action == ConnectProtocol.ACTION_PAUSE && message.clientMs != null) {
-                    sendFrame(active, ConnectServerFrame(type = ConnectProtocol.FRAME_PAUSED, clientMs = message.clientMs))
+                    sendFrame(
+                        active,
+                        ConnectServerFrame(
+                            type = ConnectProtocol.FRAME_PAUSED,
+                            clientMs = message.clientMs,
+                            sessionId = active.sessionId,
+                            sessionEpoch = active.sessionEpoch,
+                            commandId = message.commandId,
+                        ),
+                    )
                 }
             }
         }
@@ -510,23 +685,23 @@ object AndroidConnectHost {
         if (action in setOf(
                 ConnectProtocol.ACTION_PLAY,
                 ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE,
-                ConnectProtocol.ACTION_LOAD_QUEUE,
                 ConnectProtocol.ACTION_JUMP_TO,
-            ) && DesktopConnectController.state.value.run { connected || connecting }
+            )
         ) {
-            DesktopConnectController.disconnect(resumeHere = false)
+            DesktopConnectController.takeLocalOwnership()
         }
 
+        if (action == ConnectProtocol.ACTION_LOAD_QUEUE) CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "Loading queue on phone, play=${message.play != false}")
         when (action) {
             ConnectProtocol.ACTION_PLAY -> {
                 if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
-                player.play()
+                startPlayback?.invoke()
             }
             ConnectProtocol.ACTION_PAUSE, ConnectProtocol.ACTION_STOP -> player.pause()
             ConnectProtocol.ACTION_TOGGLE_PLAY_PAUSE -> {
                 if (player.isPlaying || player.playWhenReady) player.pause() else {
                     if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
-                    player.play()
+                    startPlayback?.invoke()
                 }
             }
             ConnectProtocol.ACTION_SEEK -> message.positionMs?.let { player.seekTo(it.coerceAtLeast(0L)) }
@@ -539,15 +714,16 @@ object AndroidConnectHost {
             ConnectProtocol.ACTION_SET_REPEAT -> message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
             ConnectProtocol.ACTION_SET_SHUFFLE -> message.shuffle?.let { player.shuffleModeEnabled = it }
             ConnectProtocol.ACTION_LOAD_QUEUE -> {
-                val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS)
-                if (tracks.isNotEmpty()) {
-                    val idx = (message.index ?: 0).coerceIn(0, tracks.lastIndex)
-                    val items = tracks.map { it.toAndroidSong().toMediaItem() }
-                    player.setMediaItems(items, idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
-                    player.prepare()
-                    message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
-                    if (message.play != false) player.play() else player.pause()
-                }
+                applyPhoneQueueHandoff(
+                    message,
+                    releaseController = DesktopConnectController::takeLocalOwnership,
+                    replaceQueue = { tracks, index, position ->
+                        player.setMediaItems(tracks.map { it.toAndroidSong().toMediaItem() }, index, position)
+                        player.prepare()
+                        message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
+                    },
+                    setPlaying = { play -> if (play) startPlayback?.invoke() else player.pause() },
+                )
             }
             ConnectProtocol.ACTION_JUMP_TO -> {
                 val vid = message.videoId?.takeIf { it.isNotBlank() } ?: return
@@ -555,29 +731,40 @@ object AndroidConnectHost {
                     ?: (0 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == vid }
                 if (idx != null) {
                     player.seekTo(idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
-                    if (message.play != false) player.play() else player.pause()
+                    if (message.play != false) startPlayback?.invoke() else player.pause()
                 }
             }
         }
         onPlaybackChanged()
     }
 
-    private fun buildStateFrame(bumpSeq: Boolean): ConnectServerFrame {
+    private fun buildStateFrame(
+        bumpSeq: Boolean,
+        sessionId: String? = null,
+        epoch: Long = sessionEpochCounter.get(),
+    ): ConnectServerFrame {
         val now = System.currentTimeMillis()
         val seq = if (bumpSeq) stateSeq.incrementAndGet() else stateSeq.get()
         return ConnectServerFrame(
             type = ConnectProtocol.FRAME_STATE,
             serverMs = now,
-            state = snapshotPlaybackState(now).copy(seq = seq),
+            state = snapshotPlaybackState(now, sessionId = sessionId, epoch = epoch).copy(seq = seq),
+            sessionId = sessionId,
+            sessionEpoch = epoch,
         )
     }
 
-    private fun snapshotPlaybackState(nowMs: Long): ConnectPlaybackState {
+    private fun snapshotPlaybackState(
+        nowMs: Long,
+        sessionId: String? = null,
+        epoch: Long = sessionEpochCounter.get(),
+    ): ConnectPlaybackState {
         val player = playerProvider?.invoke()
         val song = player?.currentMediaItem?.toSong()
         val track = song?.takeUnless(::isLocalOnlySong)?.toConnectTrack(
             player?.duration?.takeIf { it > 0L } ?: 0L,
         )
+        val effectiveDur = (player?.duration?.takeIf { it > 0L } ?: track?.durationMs?.takeIf { it > 0L } ?: 0L)
         return ConnectPlaybackState(
             seq = stateSeq.get(),
             queueSeq = queueSeq.get(),
@@ -588,10 +775,13 @@ object AndroidConnectHost {
             buffering = player?.playbackState == Player.STATE_BUFFERING,
             positionMs = player?.currentPosition?.coerceAtLeast(0L) ?: 0L,
             anchorMs = nowMs,
-            durationMs = player?.duration?.takeIf { it > 0L } ?: 0L,
+            durationMs = effectiveDur,
             volume = currentMediaVolume(),
             repeatMode = toWireRepeat(player?.repeatMode ?: Player.REPEAT_MODE_OFF),
             shuffle = player?.shuffleModeEnabled ?: false,
+            sessionId = sessionId,
+            sessionEpoch = epoch,
+            ownerDeviceId = deviceId,
         )
     }
 
@@ -635,7 +825,7 @@ object AndroidConnectHost {
                     runCatching { active.session.send(Frame.Text(encoded)) }
                         .onFailure {
                             sessions.remove(active.sessionId)
-                            _state.update { s -> s.copy(connectedClientsCount = sessions.size) }
+                            _state.update { s -> s.copy(connectedClientsCount = sessions.size, controllers = connectedControllers()) }
                         }
                 }
             }
@@ -788,4 +978,18 @@ object AndroidConnectHost {
             else -> model
         }.take(60)
     }
+}
+
+/** Called on the player thread so releasing the old route finishes before queue replacement. */
+internal fun applyPhoneQueueHandoff(
+    message: ConnectClientFrame,
+    releaseController: () -> Unit,
+    replaceQueue: (List<ConnectTrack>, Int, Long) -> Unit,
+    setPlaying: (Boolean) -> Unit,
+) {
+    val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS)
+    if (tracks.isEmpty()) return
+    releaseController()
+    replaceQueue(tracks, (message.index ?: 0).coerceIn(tracks.indices), (message.positionMs ?: 0L).coerceAtLeast(0L))
+    setPlaying(message.play != false)
 }

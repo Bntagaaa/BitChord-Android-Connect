@@ -9,11 +9,14 @@ import android.os.Build
 import android.util.Log
 import com.music.bitchord.data.connect.ConnectApiError
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
+import com.music.bitchord.data.connect.ConnectFailureReason
 import com.music.bitchord.data.connect.ConnectHostInfo
 import com.music.bitchord.data.connect.ConnectPairLink
 import com.music.bitchord.data.connect.ConnectPairRequest
 import com.music.bitchord.data.connect.ConnectPairResponse
 import com.music.bitchord.data.connect.ConnectProtocol
+import com.music.bitchord.data.connect.CrossControlConnectionState
+import com.music.bitchord.data.connect.CrossControlLog
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.wear.WearBridge
 import io.ktor.client.HttpClient
@@ -74,6 +77,10 @@ object DesktopConnectController {
     private const val PREFS_NAME = "bitchord_desktop_connect"
     private const val KEY_CLIENT_ID = "client_id"
     private const val KEY_SAVED_DEVICES = "saved_devices_v1"
+    private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+
+    private const val MAX_RECONNECT_ATTEMPTS = 5
+    private val RECONNECT_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)
 
     data class Device(
         val id: String,
@@ -84,6 +91,12 @@ object DesktopConnectController {
         val online: Boolean,
         val connecting: Boolean,
         val connected: Boolean,
+        val connectionState: CrossControlConnectionState = when {
+            connected -> CrossControlConnectionState.CONNECTED
+            connecting -> CrossControlConnectionState.CONNECTING
+            else -> CrossControlConnectionState.DISCONNECTED
+        },
+        val failureReason: ConnectFailureReason = ConnectFailureReason.NONE,
     )
 
     data class State(
@@ -91,12 +104,16 @@ object DesktopConnectController {
         val connectedDeviceId: String? = null,
         val connectedName: String? = null,
         val connectingDeviceId: String? = null,
+        val connectionState: CrossControlConnectionState = CrossControlConnectionState.DISCONNECTED,
+        val targetDeviceId: String? = null,
+        val failureReason: ConnectFailureReason = ConnectFailureReason.NONE,
+        val reconnectAttempt: Int = 0,
         val discovering: Boolean = false,
         val pairing: Boolean = false,
         val error: String? = null,
     ) {
-        val connected: Boolean get() = connectedDeviceId != null
-        val connecting: Boolean get() = connectingDeviceId != null
+        val connected: Boolean get() = connectionState == CrossControlConnectionState.CONNECTED && connectedDeviceId != null
+        val connecting: Boolean get() = connectionState.isInProgress
     }
 
     private data class DiscoveredDesktop(
@@ -135,6 +152,70 @@ object DesktopConnectController {
     private val _volume = MutableStateFlow(1f)
     val volume: StateFlow<Float> = _volume.asStateFlow()
 
+    private val _autoReconnect = MutableStateFlow(true)
+    val autoReconnect: StateFlow<Boolean> = _autoReconnect.asStateFlow()
+
+    private const val KEY_ROUTE = "last_remote_output"
+
+    private fun rememberOutput(id: String?) {
+        prefs?.edit()?.putString(KEY_ROUTE, id)?.apply()
+    }
+
+    fun onForeground() {
+        val target = playback ?: return
+        scope.launch(Dispatchers.Main) {
+            if (playback !== target) return@launch
+            try {
+                AndroidConnectHost.checkListener()
+                if (_state.value.connected) {
+                    target.requestSync()
+                } else {
+                    probeSavedDevices()
+                    restoreOutput()
+                }
+            } catch (error: RuntimeException) {
+                reportStartupFailure(error)
+            }
+        }
+    }
+
+    internal fun reportStartupFailure(error: RuntimeException) {
+        Log.w(TAG, "Cross Control initialization failed", error)
+        _state.update { it.copy(error = "Cross Control could not start. Reopen the app to retry.") }
+    }
+
+    private fun restoreOutput(reachableId: String? = null) {
+        val target = playback ?: return
+        val id = prefs?.getString(KEY_ROUTE, null) ?: return
+        if (reachableId != null && id != reachableId) return
+        val restore = com.music.bitchord.data.connect.canRestoreRemoteOutput(
+            id, _autoReconnect.value && !manualDisconnect, _state.value.connectionState,
+            locallyBusy = !target.canAutoAttach() || CastController.state.value.casting || WearBridge.watchOutput.value.active,
+            hasIncomingController = AndroidConnectHost.state.value.connectedClientsCount > 0,
+        )
+        if (!restore) return
+        connect(id, isReconnect = true)
+    }
+
+    fun setAutoReconnect(enabled: Boolean) {
+        _autoReconnect.value = enabled
+        prefs?.edit()?.putBoolean(KEY_AUTO_RECONNECT, enabled)?.apply()
+        if (!enabled) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            if (_state.value.connectionState == CrossControlConnectionState.RECONNECTING) {
+                _state.update {
+                    it.copy(
+                        connectingDeviceId = null,
+                        connectionState = CrossControlConnectionState.DISCONNECTED,
+                        reconnectAttempt = 0,
+                    )
+                }
+                publishDevices()
+            }
+        }
+    }
+
     private val lock = Any()
     private val savedDevices = LinkedHashMap<String, SavedDesktopDevice>()
     private val discoveredDevices = LinkedHashMap<String, DiscoveredDesktop>()
@@ -143,6 +224,9 @@ object DesktopConnectController {
     @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var playback: DesktopConnectPlayback? = null
     @Volatile private var started = false
+    @Volatile private var manualDisconnect = false
+    private var reconnectJob: kotlinx.coroutines.Job? = null
+    private var probeLoopJob: kotlinx.coroutines.Job? = null
 
     fun ensureStarted(context: Context) {
         if (started) return
@@ -151,13 +235,19 @@ object DesktopConnectController {
             val app = context.applicationContext
             appContext = app
             prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            _autoReconnect.value = prefs?.getBoolean(KEY_AUTO_RECONNECT, true) ?: true
             loadSavedDevicesLocked()
             started = true
         }
         val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
-        })
+        try {
+            manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+            })
+        } catch (error: RuntimeException) {
+            // Device policy or callback limits can prevent registration. Periodic probes still work.
+            Log.w(TAG, "Network callback unavailable; using periodic discovery", error)
+        }
         scope.launch {
             while (isActive) {
                 if (playback != null && !_state.value.connected) probeSavedDevices()
@@ -169,11 +259,14 @@ object DesktopConnectController {
 
     fun attach(target: DesktopConnectPlayback) {
         playback = target
-        probeSavedDevices()
+        onForeground()
     }
 
     fun detach(target: DesktopConnectPlayback) {
-        if (playback === target) playback = null
+        if (playback !== target) return
+        playback = null
+        reconnectJob?.cancel()
+        onDisconnected()
     }
 
     /**
@@ -307,7 +400,15 @@ object DesktopConnectController {
     }
 
     /** Connects to an already-paired PC using its saved bearer token. */
-    fun connect(deviceId: String) {
+    fun connect(deviceId: String, isReconnect: Boolean = false, reconnectAttempt: Int = 0) {
+        val currentState = _state.value
+        if (!isReconnect && (
+                (currentState.connected && currentState.connectedDeviceId == deviceId) ||
+                    (currentState.connectionState.isInProgress && currentState.targetDeviceId == deviceId)
+                )
+        ) {
+            return
+        }
         val saved = synchronized(lock) {
             val base = savedDevices[deviceId] ?: return
             val live = discoveredDevices[deviceId]
@@ -322,16 +423,62 @@ object DesktopConnectController {
         }
         val target = playback
         if (target == null) {
-            _state.update { it.copy(error = "Playback service is not ready yet. Try again in a moment.") }
+            _state.update {
+                it.copy(
+                    connectionState = CrossControlConnectionState.FAILED,
+                    failureReason = ConnectFailureReason.APP_CLOSED,
+                    error = "Playback service is not ready yet. Try again in a moment.",
+                )
+            }
             return
         }
+        if (!isReconnect) {
+            rememberOutput(null)
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
+        manualDisconnect = false
         // One remote speaker at a time.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
 
-        _state.update { it.copy(connectingDeviceId = saved.deviceId, error = null) }
+        _state.update {
+            it.copy(
+                connectingDeviceId = saved.deviceId,
+                targetDeviceId = saved.deviceId,
+                connectionState = if (isReconnect) CrossControlConnectionState.RECONNECTING else CrossControlConnectionState.CONNECTING,
+                failureReason = ConnectFailureReason.NONE,
+                reconnectAttempt = reconnectAttempt,
+                error = null,
+            )
+        }
         publishDevices()
-        target.connectTo(saved)
+        CrossControlLog.record(
+            if (isReconnect) CrossControlLog.CAT_RECONNECT else CrossControlLog.CAT_CONNECTION,
+            "${if (isReconnect) "Reconnecting (attempt $reconnectAttempt)" else "Connecting"} to ${saved.name}",
+        )
+        target.connectTo(saved, isReconnect = isReconnect)
+    }
+
+    fun cancelConnect() {
+        manualDisconnect = true
+        rememberOutput(null)
+        reconnectJob?.cancel()
+        reconnectJob = null
+        playback?.disconnect(resumeHere = false)
+        _state.update {
+            it.copy(
+                connectedDeviceId = null,
+                connectedName = null,
+                connectingDeviceId = null,
+                targetDeviceId = null,
+                connectionState = CrossControlConnectionState.DISCONNECTED,
+                failureReason = ConnectFailureReason.NONE,
+                reconnectAttempt = 0,
+                error = null,
+            )
+        }
+        publishDevices()
     }
 
     /**
@@ -418,7 +565,24 @@ object DesktopConnectController {
         pairAndConnect(parsed.host, port, pin)
     }
 
+    val remoteOutputSelected: Boolean get() = playback?.active == true
+    internal val explicitlyDisconnected: Boolean get() = manualDisconnect
+
+    internal fun takeLocalOwnership() {
+        if (_state.value.run { connected || connecting } || playback?.active == true) {
+            disconnect(resumeHere = false)
+        } else {
+            rememberOutput(null)
+        }
+    }
+
+    fun selectLocalOutput() { playback?.selectLocalOutput() }
+
     fun disconnect(resumeHere: Boolean) {
+        manualDisconnect = true
+        rememberOutput(null)
+        reconnectJob?.cancel()
+        reconnectJob = null
         if (resumeHere && playback?.active == true) {
             playback?.disconnect(true)
             return
@@ -429,6 +593,10 @@ object DesktopConnectController {
                 connectedDeviceId = null,
                 connectedName = null,
                 connectingDeviceId = null,
+                targetDeviceId = null,
+                connectionState = CrossControlConnectionState.DISCONNECTED,
+                failureReason = ConnectFailureReason.NONE,
+                reconnectAttempt = 0,
                 error = null,
             )
         }
@@ -436,7 +604,14 @@ object DesktopConnectController {
     }
 
     fun forgetDevice(deviceId: String) {
-        if (_state.value.connectedDeviceId == deviceId || _state.value.connectingDeviceId == deviceId) {
+        if (_state.value.connectedDeviceId == deviceId ||
+            _state.value.connectingDeviceId == deviceId ||
+            _state.value.targetDeviceId == deviceId
+        ) {
+            manualDisconnect = true
+            rememberOutput(null)
+            reconnectJob?.cancel()
+            reconnectJob = null
             playback?.disconnect(resumeHere = false)
         }
         synchronized(lock) {
@@ -448,6 +623,10 @@ object DesktopConnectController {
                 connectedDeviceId = it.connectedDeviceId?.takeUnless { id -> id == deviceId },
                 connectedName = if (it.connectedDeviceId == deviceId) null else it.connectedName,
                 connectingDeviceId = it.connectingDeviceId?.takeUnless { id -> id == deviceId },
+                targetDeviceId = it.targetDeviceId?.takeUnless { id -> id == deviceId },
+                connectionState = if (it.connectedDeviceId == deviceId || it.targetDeviceId == deviceId) {
+                    CrossControlConnectionState.DISCONNECTED
+                } else it.connectionState,
             )
         }
         publishDevices()
@@ -465,18 +644,44 @@ object DesktopConnectController {
         }?.let { AndroidPairedPeer(it.deviceId, it.name, "pc", token) }
     }
 
+    internal fun peerDisconnected() {
+        manualDisconnect = true
+        rememberOutput(null)
+        reconnectJob?.cancel()
+    }
+
+    internal fun returnDevice(clientId: String, advertised: String?, reverse: Boolean, address: String): String? =
+        synchronized(lock) {
+            savedDevices.values.firstOrNull {
+                if (reverse) {
+                    it.deviceId == clientId
+                } else if (advertised != null) {
+                    it.deviceId == advertised && (it.pairedClientId == clientId || it.pairedClientId == null)
+                } else {
+                    it.pairedClientId == clientId
+                }
+            }?.deviceId
+        }
+
     internal fun rememberReturnRoute(clientId: String, id: String, name: String, host: String, port: Int, token: String) {
         if (id.isBlank() || id.length > 128 || port !in 1..65535) return
         synchronized(lock) {
             val existing = savedDevices[id]
-            if (existing != null && existing.pairedClientId != clientId) return
-            val route = SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
-            if (existing?.copy(lastConnectedMs = 0L) == route) return
+            val route = if (existing != null && existing.pairedClientId == null) {
+                existing.copy(name = name.ifBlank { existing.name }, host = host, port = port)
+            } else if (existing != null && existing.pairedClientId != clientId) {
+                return
+            } else {
+                SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
+            }
+            if (existing?.copy(lastConnectedMs = 0L) == route.copy(lastConnectedMs = 0L)) return
             savedDevices[id] = route
             persistSavedDevicesLocked()
         }
         publishDevices()
     }
+
+    internal fun onCommandError() { _state.update { it.copy(error = "PC could not apply the playback command.") } }
 
     fun clearError() {
         _state.update { it.copy(error = null) }
@@ -488,7 +693,18 @@ object DesktopConnectController {
         playback?.setVolume(clamped)
     }
 
+    internal fun onConnectionState(deviceId: String, state: CrossControlConnectionState) {
+        _state.update {
+            if (it.targetDeviceId == deviceId || it.connectingDeviceId == deviceId) {
+                it.copy(connectionState = state)
+            } else it
+        }
+        publishDevices()
+    }
+
     internal fun onConnected(device: SavedDesktopDevice, liveName: String?) {
+        rememberOutput(device.deviceId)
+        CrossControlLog.record(CrossControlLog.CAT_OWNERSHIP, "PC is the selected playback output")
         val resolvedName = liveName?.takeIf { it.isNotBlank() } ?: device.name
         synchronized(lock) {
             savedDevices[device.deviceId] = device.copy(
@@ -502,25 +718,84 @@ object DesktopConnectController {
                 connectedDeviceId = device.deviceId,
                 connectedName = resolvedName,
                 connectingDeviceId = null,
+                targetDeviceId = device.deviceId,
+                connectionState = CrossControlConnectionState.CONNECTED,
+                failureReason = ConnectFailureReason.NONE,
+                reconnectAttempt = 0,
                 error = null,
             )
         }
         publishDevices()
+        CrossControlLog.record(CrossControlLog.CAT_CONNECTION, "Connected to $resolvedName")
     }
 
-    internal fun onDisconnected(errorMessage: String? = null, unauthorizedDeviceId: String? = null) {
+    internal fun onDisconnected(
+        errorMessage: String? = null,
+        unauthorizedDeviceId: String? = null,
+        failureReason: ConnectFailureReason = ConnectFailureReason.NONE,
+        canReconnectDeviceId: String? = null,
+    ) {
         if (unauthorizedDeviceId != null) {
             synchronized(lock) {
                 savedDevices.remove(unauthorizedDeviceId)
                 persistSavedDevicesLocked()
             }
         }
+        val current = _state.value
+        val nextAttempt = current.reconnectAttempt + 1
+        val shouldReconnect = !manualDisconnect &&
+            _autoReconnect.value &&
+            unauthorizedDeviceId == null &&
+            canReconnectDeviceId != null &&
+            nextAttempt <= MAX_RECONNECT_ATTEMPTS
+
+        if (shouldReconnect) {
+            _state.update {
+                it.copy(
+                    connectedDeviceId = null,
+                    connectedName = null,
+                    connectingDeviceId = canReconnectDeviceId,
+                    targetDeviceId = canReconnectDeviceId,
+                    connectionState = CrossControlConnectionState.RECONNECTING,
+                    failureReason = failureReason,
+                    reconnectAttempt = nextAttempt,
+                    error = null,
+                )
+            }
+            publishDevices()
+            val baseDelay = RECONNECT_BACKOFF_MS[(nextAttempt - 1).coerceIn(0, RECONNECT_BACKOFF_MS.lastIndex)]
+            val jitter = (Math.random() * 600.0).toLong()
+            val delayMs = baseDelay + jitter
+            CrossControlLog.record(
+                CrossControlLog.CAT_RECONNECT,
+                "Recovery attempt $nextAttempt/$MAX_RECONNECT_ATTEMPTS scheduled in ${delayMs}ms",
+            )
+            reconnectJob?.cancel()
+            reconnectJob = scope.launch {
+                kotlinx.coroutines.delay(delayMs)
+                if (manualDisconnect) return@launch
+                withContext(Dispatchers.Main) {
+                    connect(canReconnectDeviceId!!, isReconnect = true, reconnectAttempt = nextAttempt)
+                }
+            }
+            return
+        }
+
+        val finalState = if (!manualDisconnect && failureReason != ConnectFailureReason.NONE) {
+            CrossControlConnectionState.FAILED
+        } else {
+            CrossControlConnectionState.DISCONNECTED
+        }
         _state.update {
             it.copy(
                 connectedDeviceId = null,
                 connectedName = null,
                 connectingDeviceId = null,
-                error = errorMessage,
+                targetDeviceId = if (finalState == CrossControlConnectionState.FAILED) it.targetDeviceId else null,
+                connectionState = finalState,
+                failureReason = if (manualDisconnect) ConnectFailureReason.NONE else failureReason,
+                reconnectAttempt = 0,
+                error = if (manualDisconnect) null else errorMessage,
             )
         }
         publishDevices()
@@ -628,6 +903,9 @@ object DesktopConnectController {
         publishDevices()
     }
 
+    // Only the serialized probe modifies this set. A peer coming online after retry exhaustion
+    // gets one recovery attempt, even if the controller window stayed open.
+    private val reachablePeers = mutableSetOf<String>()
     private val probing = java.util.concurrent.atomic.AtomicBoolean()
 
     private fun probeSavedDevices() {
@@ -635,11 +913,11 @@ object DesktopConnectController {
         if (snapshot.isEmpty() || !probing.compareAndSet(false, true)) return
         scope.launch {
             for (saved in snapshot) {
-                runCatching {
+                val online = runCatching {
                     val res = kotlinx.coroutines.withTimeout(3500L) { httpClient.get("http://${saved.host}:${saved.port}/connect/info") }
                     if (res.status.isSuccess()) {
                         val info = json.decodeFromString<ConnectHostInfo>(res.bodyAsText())
-                        if (info.deviceId != saved.deviceId) return@runCatching
+                        if (info.deviceId != saved.deviceId) return@runCatching false
                         if (info.platform.equals("pc", ignoreCase = true)) {
                             registerDiscoveredPeer(
                                 id = info.deviceId,
@@ -648,13 +926,13 @@ object DesktopConnectController {
                                 port = saved.port,
                                 serviceName = "saved-${info.deviceId}",
                             )
-                            if (info.isPlaying) withContext(Dispatchers.Main) {
-                                if (playback?.canAutoAttach() == true && !_state.value.connected &&
-                                    !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
-                                ) connect(saved.deviceId)
-                            }
                         }
-                    }
+                        true
+                    } else false
+                }.getOrDefault(false)
+                if (!online) reachablePeers.remove(saved.deviceId)
+                else if (reachablePeers.add(saved.deviceId)) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) { restoreOutput(saved.deviceId) }
                 }
             }
         }.invokeOnCompletion { probing.set(false) }
@@ -736,10 +1014,17 @@ object DesktopConnectController {
 
     private fun publishDevices() {
         val currentState = _state.value
+        fun deviceState(id: String): Pair<CrossControlConnectionState, ConnectFailureReason> = when {
+            currentState.connectedDeviceId == id -> CrossControlConnectionState.CONNECTED to ConnectFailureReason.NONE
+            currentState.targetDeviceId == id -> currentState.connectionState to currentState.failureReason
+            currentState.connectingDeviceId == id -> CrossControlConnectionState.CONNECTING to ConnectFailureReason.NONE
+            else -> CrossControlConnectionState.DISCONNECTED to ConnectFailureReason.NONE
+        }
         val merged = synchronized(lock) {
             val byId = LinkedHashMap<String, Device>()
             for (d in discoveredDevices.values) {
                 val saved = savedDevices[d.id]
+                val (connState, failReason) = deviceState(d.id)
                 byId[d.id] = Device(
                     id = d.id,
                     name = d.name,
@@ -747,21 +1032,26 @@ object DesktopConnectController {
                     port = d.port,
                     paired = saved != null,
                     online = true,
-                    connecting = currentState.connectingDeviceId == d.id,
-                    connected = currentState.connectedDeviceId == d.id,
+                    connecting = connState.isInProgress,
+                    connected = connState == CrossControlConnectionState.CONNECTED,
+                    connectionState = connState,
+                    failureReason = failReason,
                 )
             }
             for (s in savedDevices.values) {
                 if (s.deviceId !in byId) {
+                    val (connState, failReason) = deviceState(s.deviceId)
                     byId[s.deviceId] = Device(
                         id = s.deviceId,
                         name = s.name,
                         host = s.host,
                         port = s.port,
                         paired = true,
-                        online = currentState.connectedDeviceId == s.deviceId,
-                        connecting = currentState.connectingDeviceId == s.deviceId,
-                        connected = currentState.connectedDeviceId == s.deviceId,
+                        online = connState == CrossControlConnectionState.CONNECTED,
+                        connecting = connState.isInProgress,
+                        connected = connState == CrossControlConnectionState.CONNECTED,
+                        connectionState = connState,
+                        failureReason = failReason,
                     )
                 }
             }

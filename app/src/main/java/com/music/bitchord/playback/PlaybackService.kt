@@ -1102,6 +1102,9 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (AndroidConnectHost.state.value.connectedClientsCount > 0) {
+                com.music.bitchord.data.connect.CrossControlLog.record("Playback", "playWhenReady=$playWhenReady reason=$reason state=${player?.playbackState}")
+            }
             // The audio controller may use an end-of-item hold to hand off late.
             if (!playWhenReady && reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                 crossfade?.cancelAutoMixVisual()
@@ -1222,6 +1225,9 @@ class PlaybackService : MediaLibraryService() {
         // Nothing follows the last track, so there is no transition to
         // pause on — the queue simply runs out and the timer is spent.
         override fun onPlaybackStateChanged(state: Int) {
+            if (AndroidConnectHost.state.value.connectedClientsCount > 0) {
+                com.music.bitchord.data.connect.CrossControlLog.record("Playback", "state=$state playWhenReady=${player?.playWhenReady}")
+            }
             if (state == Player.STATE_IDLE) crossfade?.cancelAutoMixVisual()
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
@@ -2046,9 +2052,13 @@ class PlaybackService : MediaLibraryService() {
         // whose queue is already restored.
         CastController.ensureStarted(this)
         CastController.attach(castPlayback)
-        DesktopConnectController.ensureStarted(this)
-        DesktopConnectController.attach(desktopConnectPlayback)
-        AndroidConnectHost.start(this) { player }
+        try {
+            DesktopConnectController.ensureStarted(this)
+            AndroidConnectHost.start(this, { (mediaSession?.player ?: player)?.play() }) { player }
+            DesktopConnectController.attach(desktopConnectPlayback)
+        } catch (error: RuntimeException) {
+            DesktopConnectController.reportStartupFailure(error)
+        }
     }
 
     /**
