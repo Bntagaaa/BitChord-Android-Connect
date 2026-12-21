@@ -11,6 +11,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.connect.ConnectClientFrame
 import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectFailureReason
+import com.music.bitchord.data.connect.ConnectKaraokeState
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
@@ -22,10 +23,15 @@ import com.music.bitchord.data.connect.HostIdentityMismatchException
 import com.music.bitchord.data.connect.ProtocolIncompatibleException
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.MusicOnlyPlayback
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
+import com.music.bitchord.ui.player.KaraokeMix
+import com.music.bitchord.ui.player.KaraokeStatus
+import com.music.bitchord.ui.player.KaraokeStem
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.websocket.WebSockets
@@ -98,6 +104,8 @@ class DesktopConnectPlayback(
     @Volatile private var currentSessionEpoch: Long = 0L
     private var connectionJob: Job? = null
     private var upcomingDebounceJob: Job? = null
+    private var karaokeDebounceJob: Job? = null
+    private var karaokeRequestedAt = 0L
     private var activeDevice: SavedDesktopDevice? = null
 
     private var remoteState: ConnectPlaybackState? = null
@@ -282,12 +290,15 @@ class DesktopConnectPlayback(
         connectionJob = null
         upcomingDebounceJob?.cancel()
         upcomingDebounceJob = null
+        karaokeDebounceJob?.cancel()
+        karaokeDebounceJob = null
         activeDevice = null
 
         val wasActive = active
         val lastTrackId = remoteState?.track?.videoId
         val wasPlaying = wantsPlay || isPlaying
         val handoffPosition = positionMs
+        val handoffKaraoke = remoteState?.karaoke?.sanitized()?.takeIf { it.enabled }
 
         if (resumeHere && prevSession != null) {
             // Flush ACTION_PAUSE over the WebSocket BEFORE cancelling connectionJob or starting local playback
@@ -304,7 +315,13 @@ class DesktopConnectPlayback(
                         loading = false
                         wantsPlay = false
                         expectedVideoId = null
-                        resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere = confirmed, wasPlaying = wasPlaying)
+                        resumeLocalAfterHandoff(
+                            lastTrackId,
+                            handoffPosition,
+                            resumeHere = confirmed,
+                            wasPlaying = wasPlaying,
+                            handoffKaraoke = handoffKaraoke,
+                        )
                         DesktopConnectController.onDisconnected(if (confirmed) null else "PC did not confirm pause.")
 
                         if (notifyController) DesktopConnectController.onDisconnected()
@@ -342,13 +359,14 @@ class DesktopConnectPlayback(
         val lastTrackId = remoteState?.track?.videoId
         val wasPlaying = wantsPlay || isPlaying
         val handoffPosition = positionMs
+        val handoffKaraoke = remoteState?.karaoke?.sanitized()?.takeIf { it.enabled }
         active = false
         remoteState = null
         remoteQueue = ConnectQueueState()
         loading = false
         wantsPlay = false
         expectedVideoId = null
-        resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere, wasPlaying)
+        resumeLocalAfterHandoff(lastTrackId, handoffPosition, resumeHere, wasPlaying, handoffKaraoke)
     }
 
     private fun resumeLocalAfterHandoff(
@@ -356,12 +374,20 @@ class DesktopConnectPlayback(
         handoffPosition: Long,
         resumeHere: Boolean,
         wasPlaying: Boolean,
+        handoffKaraoke: ConnectKaraokeState? = null,
     ) {
         localPlayer()?.let { player ->
             val idx = lastTrackId?.let { findIndex(player, it) }
             if (idx != null) player.seekTo(idx, handoffPosition) else player.seekTo(handoffPosition)
             if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) player.prepare()
             if (resumeHere && wasPlaying) player.play()
+        }
+        if (resumeHere && handoffKaraoke != null) {
+            AppSettings.setKaraokeLevel(KaraokeStem.Vocals, handoffKaraoke.vocals)
+            AppSettings.setKaraokeLevel(KaraokeStem.Drums, handoffKaraoke.drums)
+            AppSettings.setKaraokeLevel(KaraokeStem.Bass, handoffKaraoke.bass)
+            AppSettings.setKaraokeLevel(KaraokeStem.Other, handoffKaraoke.other)
+            AppSettings.karaokeEnabled.value = true
         }
         sink?.onRemoteRouteChanged()
         onChanged()
@@ -407,6 +433,76 @@ class DesktopConnectPlayback(
         DesktopConnectController.onRemoteVolume(clamped)
         sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_SET_VOLUME, volume = clamped))
         sink?.onRemoteVolumeChanged()
+    }
+
+    fun swapTrackVersion(target: Song) {
+        if (!active) return
+        if (target.isVideo) {
+            MusicOnlyPlayback.keep(target.videoId)
+        } else {
+            localPlayer()?.currentMediaItem?.mediaId?.let(MusicOnlyPlayback::letGo)
+        }
+        expectedVideoId = target.videoId
+        expectedAt = SystemClock.elapsedRealtime()
+        loading = true
+        sendControl(
+            ConnectClientFrame.control(
+                action = ConnectProtocol.ACTION_SWAP_VERSION,
+                track = target.toConnectTrack(),
+                videoId = target.videoId,
+                isVideo = target.isVideo,
+                positionMs = positionMs,
+                play = wantsPlay,
+            ),
+        )
+        sink?.onRemotePlaybackChanged()
+        onChanged()
+    }
+
+    fun setRemoteKaraokeEnabled(on: Boolean) {
+        if (!active) return
+        karaokeDebounceJob?.cancel()
+        karaokeDebounceJob = null
+        val base = DesktopConnectController.remoteKaraoke.value ?: snapshotLocalKaraokeState()
+        val next = base.copy(
+            enabled = on,
+            status = if (on) ConnectProtocol.KARAOKE_PREPARING else ConnectProtocol.KARAOKE_OFF,
+        ).sanitized()
+        karaokeRequestedAt = SystemClock.elapsedRealtime()
+        remoteState = remoteState?.copy(karaoke = next)
+        DesktopConnectController.onRemoteKaraoke(next)
+        sendControl(
+            ConnectClientFrame.control(
+                action = ConnectProtocol.ACTION_SET_KARAOKE,
+                karaoke = next,
+            ),
+        )
+    }
+
+    fun setRemoteKaraokeLevel(stem: KaraokeStem, value: Float) {
+        if (!active) return
+        val clamped = value.coerceIn(0f, 1f)
+        val base = DesktopConnectController.remoteKaraoke.value ?: snapshotLocalKaraokeState()
+        val next = when (stem) {
+            KaraokeStem.Vocals -> base.copy(vocals = clamped)
+            KaraokeStem.Drums -> base.copy(drums = clamped)
+            KaraokeStem.Bass -> base.copy(bass = clamped)
+            KaraokeStem.Other -> base.copy(other = clamped)
+        }.sanitized()
+        karaokeRequestedAt = SystemClock.elapsedRealtime()
+        remoteState = remoteState?.copy(karaoke = next)
+        DesktopConnectController.onRemoteKaraoke(next)
+        karaokeDebounceJob?.cancel()
+        karaokeDebounceJob = scope.launch(Dispatchers.Main) {
+            delay(KARAOKE_DEBOUNCE_MS)
+            if (!active) return@launch
+            sendControl(
+                ConnectClientFrame.control(
+                    action = ConnectProtocol.ACTION_SET_KARAOKE,
+                    karaoke = next,
+                ),
+            )
+        }
     }
 
     override fun restoreQueueCurrent(item: MediaItem?, positionMs: Long, playWhenReady: Boolean): Boolean {
@@ -549,6 +645,8 @@ class DesktopConnectPlayback(
             player.currentMediaItem != null
         val localPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val localIdx = player?.currentMediaItemIndex ?: -1
+        val localKaraokeOn = AppSettings.karaokeEnabled.value
+        val localKaraokeMix = AppSettings.karaokeMix.value
 
         active = true
         frame.queue?.let { remoteQueue = it }
@@ -559,7 +657,8 @@ class DesktopConnectPlayback(
         }
         DesktopConnectController.onConnected(device, frame.deviceName)
 
-        // Quiet the phone immediately so both devices never play together.
+        // Quiet the phone immediately so both devices never play together, and stop local Karaoke DSP.
+        AppSettings.karaokeEnabled.value = false
         if (player != null) {
             player.playWhenReady = false
             player.pause()
@@ -569,14 +668,31 @@ class DesktopConnectPlayback(
         val pcHasTrack = frame.state?.track != null
         val sentQueueLoad = when {
             wasPlayingLocal && player != null && localIdx in 0 until player.mediaItemCount -> {
-                // Spotify-Connect handoff: phone was playing -> transfer playback & queue to PC.
-                sendQueueLoad(player, localIdx, localPos, play = true)
+                // Spotify-Connect handoff: phone was playing -> transfer playback, queue, and karaoke state to PC.
+                val handoffKaraoke = if (localKaraokeOn) {
+                    ConnectKaraokeState(
+                        enabled = true,
+                        vocals = localKaraokeMix.vocals,
+                        drums = localKaraokeMix.drums,
+                        bass = localKaraokeMix.bass,
+                        other = localKaraokeMix.other,
+                        status = ConnectProtocol.KARAOKE_PREPARING,
+                    ).sanitized().also {
+                        karaokeRequestedAt = SystemClock.elapsedRealtime()
+                        DesktopConnectController.onRemoteKaraoke(it)
+                    }
+                } else {
+                    DesktopConnectController.onRemoteKaraoke(frame.state?.karaoke?.sanitized())
+                    null
+                }
+                sendQueueLoad(player, localIdx, localPos, play = true, karaoke = handoffKaraoke)
             }
             pcHasTrack -> {
                 // PC is already active (playing or paused) -> adopt PC's queue & mirror it on phone!
                 val s = frame.state!!
                 wantsPlay = s.isPlaying
                 loading = s.isLoading
+                DesktopConnectController.onRemoteKaraoke(s.karaoke?.sanitized())
                 val queueToAdopt = frame.queue?.takeIf { it.items.isNotEmpty() }
                     ?: ConnectQueueState(seq = s.queueSeq, index = 0, items = listOfNotNull(s.track))
                 adoptRemoteQueueIntoPhone(queueToAdopt, s.track?.videoId, s.positionMs)
@@ -584,9 +700,13 @@ class DesktopConnectPlayback(
             }
             player != null && localIdx in 0 until player.mediaItemCount -> {
                 // Phone was paused with a loaded track and PC was empty -> mirror it onto PC paused.
+                DesktopConnectController.onRemoteKaraoke(frame.state?.karaoke?.sanitized())
                 sendQueueLoad(player, localIdx, localPos, play = false)
             }
-            else -> false
+            else -> {
+                DesktopConnectController.onRemoteKaraoke(frame.state?.karaoke?.sanitized())
+                false
+            }
         }
         if (frame.controlsPeer && !sentQueueLoad) {
             sendControl(ConnectClientFrame.control(ConnectProtocol.ACTION_CLAIM_OUTPUT))
@@ -620,6 +740,7 @@ class DesktopConnectPlayback(
         }
 
         val prevVol = remoteState?.volume
+        val prevTrack = remoteState?.track
         remoteState = s
         if (now - requestedAt >= SEEK_GRACE_MS) {
             requestedAt = 0L
@@ -631,18 +752,37 @@ class DesktopConnectPlayback(
             DesktopConnectController.onRemoteVolume(s.volume)
         }
 
-        // Keep phone's paused ExoPlayer aligned to whatever track PC is now playing.
-        val pcVideoId = s.track?.videoId
+        if (now - karaokeRequestedAt >= KARAOKE_GRACE_MS) {
+            DesktopConnectController.onRemoteKaraoke(s.karaoke?.sanitized())
+        }
+
+        // Keep MusicOnlyPlayback aligned with Desktop's active version so phone won't revert video mode.
+        val pcTrack = s.track
+        if (pcTrack != null) {
+            if (pcTrack.isVideo) {
+                MusicOnlyPlayback.keep(pcTrack.videoId)
+            } else if (prevTrack?.isVideo == true) {
+                MusicOnlyPlayback.letGo(prevTrack.videoId)
+            }
+        }
+
+        // Keep phone's paused ExoPlayer aligned to whatever track & video/audio version PC is now playing.
+        val pcVideoId = pcTrack?.videoId
         val player = localPlayer()
-        if (player != null && !pcVideoId.isNullOrBlank() && player.currentMediaItem?.mediaId != pcVideoId) {
+        val currentItem = player?.currentMediaItem
+        val needsTrackSync = currentItem?.mediaId != pcVideoId ||
+            (pcTrack != null && currentItem?.toSong()?.isVideo != pcTrack.isVideo)
+        if (player != null && !pcVideoId.isNullOrBlank() && needsTrackSync) {
             val found = findIndex(player, pcVideoId)
+            val foundSameVersion = found != null && player.getMediaItemAt(found).toSong().isVideo == pcTrack?.isVideo
             applyingRemote = true
             try {
-                if (found != null) {
+                if (found != null && foundSameVersion) {
                     player.seekTo(found, 0L)
                 } else {
                     val queueItems = remoteQueue.items.takeIf { list -> list.any { it.videoId == pcVideoId } }
-                        ?: listOfNotNull(s.track)
+                        ?.map { if (it.videoId == pcVideoId && pcTrack != null) pcTrack else it }
+                        ?: listOfNotNull(pcTrack)
                     adoptRemoteQueueIntoPhone(
                         ConnectQueueState(seq = s.queueSeq, index = s.queueIndex, items = queueItems),
                         pcVideoId,
@@ -662,9 +802,12 @@ class DesktopConnectPlayback(
     private fun syncLocalQueueIfNeeded(queue: ConnectQueueState, activeVideoId: String?) {
         if (queue.items.isEmpty()) return
         val player = localPlayer() ?: return
-        val localIds = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
-        val remoteIds = queue.items.map { it.videoId }
-        if (localIds == remoteIds) return
+        val localKeys = (0 until player.mediaItemCount).map {
+            val song = player.getMediaItemAt(it).toSong()
+            song.videoId to song.isVideo
+        }
+        val remoteKeys = queue.items.map { it.videoId to it.isVideo }
+        if (localKeys == remoteKeys) return
         // Only adopt remote queue if the phone is not in the middle of sending a new local selection.
         if (expectedVideoId != null && SystemClock.elapsedRealtime() - expectedAt < LOAD_GRACE_MS) return
         adoptRemoteQueueIntoPhone(queue, activeVideoId, remoteState?.positionMs ?: 0L)
@@ -689,7 +832,13 @@ class DesktopConnectPlayback(
 
     // ---- Outbound helpers -------------------------------------------------------
 
-    private fun sendQueueLoad(player: Player, index: Int, positionMs: Long, play: Boolean): Boolean {
+    private fun sendQueueLoad(
+        player: Player,
+        index: Int,
+        positionMs: Long,
+        play: Boolean,
+        karaoke: ConnectKaraokeState? = null,
+    ): Boolean {
         if (index !in 0 until player.mediaItemCount) return false
         val currentItem = player.getMediaItemAt(index)
         val currentSong = currentItem.toSong()
@@ -729,6 +878,7 @@ class DesktopConnectPlayback(
                 positionMs = requestedPositionMs,
                 play = play,
                 repeatMode = toWireRepeat(player.repeatMode),
+                karaoke = karaoke,
             ),
         )
         sink?.onRemotePlaybackChanged()
@@ -813,6 +963,43 @@ class DesktopConnectPlayback(
         private const val PING_INTERVAL_MS = 10_000L
         private const val SEEK_GRACE_MS = 1_500L
         private const val LOAD_GRACE_MS = 3_500L
+        private const val KARAOKE_GRACE_MS = 600L
+        private const val KARAOKE_DEBOUNCE_MS = 60L
+
+        internal fun KaraokeStatus.toWireStatus(): String = when (this) {
+            KaraokeStatus.Off -> ConnectProtocol.KARAOKE_OFF
+            KaraokeStatus.Preparing -> ConnectProtocol.KARAOKE_PREPARING
+            KaraokeStatus.Singing -> ConnectProtocol.KARAOKE_SINGING
+            KaraokeStatus.NotOnThisOutput -> ConnectProtocol.KARAOKE_NOT_ON_THIS_OUTPUT
+            KaraokeStatus.Failed -> ConnectProtocol.KARAOKE_FAILED
+        }
+
+        internal fun String.toKaraokeStatus(): KaraokeStatus = when (trim().uppercase()) {
+            ConnectProtocol.KARAOKE_PREPARING -> KaraokeStatus.Preparing
+            ConnectProtocol.KARAOKE_SINGING -> KaraokeStatus.Singing
+            ConnectProtocol.KARAOKE_NOT_ON_THIS_OUTPUT -> KaraokeStatus.NotOnThisOutput
+            ConnectProtocol.KARAOKE_FAILED -> KaraokeStatus.Failed
+            else -> KaraokeStatus.Off
+        }
+
+        internal fun ConnectKaraokeState.toKaraokeMix(): KaraokeMix = KaraokeMix(
+            vocals = vocals.coerceIn(0f, 1f),
+            drums = drums.coerceIn(0f, 1f),
+            bass = bass.coerceIn(0f, 1f),
+            other = other.coerceIn(0f, 1f),
+        )
+
+        internal fun snapshotLocalKaraokeState(): ConnectKaraokeState {
+            val mix = AppSettings.karaokeMix.value
+            return ConnectKaraokeState(
+                enabled = AppSettings.karaokeEnabled.value,
+                vocals = mix.vocals,
+                drums = mix.drums,
+                bass = mix.bass,
+                other = mix.other,
+                status = AppSettings.karaokeStatus.value.toWireStatus(),
+            )
+        }
 
         internal fun toWireRepeat(repeatMode: Int): String = when (repeatMode) {
             Player.REPEAT_MODE_ONE -> ConnectProtocol.REPEAT_ONE

@@ -88,9 +88,11 @@ import com.music.bitchord.playback.cast.CastPlayback
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
 import com.music.bitchord.playback.cast.Speakers
+import com.music.bitchord.data.connect.ConnectTrack
 import com.music.bitchord.playback.connect.AndroidConnectHost
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.playback.connect.DesktopConnectPlayback
+import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toAndroidSong
 import com.music.bitchord.playback.cast.CastStream
 import com.music.bitchord.playback.audio.PrecisionAudioSink
 import com.music.bitchord.playback.dsd.DsdExtractorsFactory
@@ -876,7 +878,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun syncKaraoke() {
         val exoPlayer = player ?: return
-        val on = AppSettings.karaokeEnabled.value
+        val on = AppSettings.karaokeEnabled.value && !speakers.active
         val active = activeKaraoke()
         val spare = if (active === karaokeA) karaokeB else karaokeA
         spare.enabled = false
@@ -928,11 +930,15 @@ class PlaybackService : MediaLibraryService() {
         track?.playheadAt(exoPlayer.currentPosition / 1000.0)
         // A tick or two of grace: the stage only reports once audio has been through it.
         karaokeSilentTicks = if (exoPlayer.isPlaying && !activeKaraoke().running) karaokeSilentTicks + 1 else 0
-        AppSettings.karaokeStatus.value = when {
+        val next = when {
             track?.failed == true -> KaraokeStatus.Failed
             karaokeSilentTicks > 2 -> KaraokeStatus.NotOnThisOutput
             track?.ready == true && !karaokeMasks.awaitingModel -> KaraokeStatus.Singing
             else -> KaraokeStatus.Preparing
+        }
+        if (AppSettings.karaokeStatus.value != next) {
+            AppSettings.karaokeStatus.value = next
+            AndroidConnectHost.onPlaybackChanged()
         }
     }
 
@@ -1779,16 +1785,27 @@ class PlaybackService : MediaLibraryService() {
                 )
             }
         }
-        // Karaoke on and off, its slider, and the lyrics view's word on the track; while
-        // on, the masks are kept ahead of the playhead and the button told what is happening.
+        // Karaoke on and off, its slider, and the remote output state; while on locally,
+        // the masks are kept ahead of the playhead and the button told what is happening.
         scope.launch {
-            combine(AppSettings.karaokeEnabled, AppSettings.karaokeMix) { _, _ -> }.collectLatest {
+            combine(
+                AppSettings.karaokeEnabled,
+                AppSettings.karaokeMix,
+                DesktopConnectController.state.map { it.connected }.distinctUntilChanged(),
+            ) { _, _, _ -> }.collectLatest {
                 syncKaraoke()
-                while (AppSettings.karaokeEnabled.value) {
+                if (!desktopConnectPlayback.active) {
+                    AndroidConnectHost.onPlaybackChanged()
+                }
+                while (AppSettings.karaokeEnabled.value && !desktopConnectPlayback.active) {
                     publishKaraoke()
                     delay(KARAOKE_TICK_MS)
                 }
-                AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                if (!desktopConnectPlayback.active) {
+                    val changed = AppSettings.karaokeStatus.value != KaraokeStatus.Off
+                    AppSettings.karaokeStatus.value = KaraokeStatus.Off
+                    if (changed) AndroidConnectHost.onPlaybackChanged()
+                }
             }
         }
         // A phone found too slow for Karaoke on its first song: off, and the button says why.
@@ -2394,7 +2411,51 @@ class PlaybackService : MediaLibraryService() {
         CastController.attach(castPlayback)
         DesktopConnectController.ensureStarted(this)
         DesktopConnectController.attach(desktopConnectPlayback)
-        AndroidConnectHost.start(this) { player }
+        AndroidConnectHost.start(
+            context = this,
+            player = { player },
+            onVersionSwap = ::handleRemoteVersionSwap,
+        )
+    }
+
+    private fun handleRemoteVersionSwap(track: ConnectTrack?, isVideo: Boolean?) {
+        if (track != null) {
+            val targetSong = track.toAndroidSong()
+            if (targetSong.isVideo) {
+                MusicOnlyPlayback.keep(targetSong.videoId)
+            } else {
+                player?.currentMediaItem?.mediaId?.let(MusicOnlyPlayback::letGo)
+            }
+            smoothSwapCurrentTrackVersion(targetSong.toMediaItem())
+            return
+        }
+        val wantVideo = isVideo ?: return
+        val current = player?.currentMediaItem?.toSong() ?: return
+        if (current.isVideo == wantVideo) return
+        scope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (wantVideo) YtMusicRepository.resolveVideo(current)
+                    else YtMusicRepository.resolveAudio(current)
+                }.getOrNull()
+            } ?: return@launch
+            if (resolved.videoId == current.videoId || resolved.isVideo != wantVideo) return@launch
+            if (player?.currentMediaItem?.mediaId != current.videoId) return@launch
+            val target = resolved.copy(
+                queueTier = current.queueTier,
+                queueEntryId = current.queueEntryId,
+                radioName = current.radioName,
+                playbackSource = current.playbackSource,
+                playbackSourceType = current.playbackSourceType,
+                playbackSourceId = current.playbackSourceId,
+            )
+            if (target.isVideo) {
+                MusicOnlyPlayback.keep(target.videoId)
+            } else {
+                MusicOnlyPlayback.letGo(current.videoId)
+            }
+            smoothSwapCurrentTrackVersion(target.toMediaItem())
+        }
     }
 
     /**
@@ -3012,6 +3073,7 @@ class PlaybackService : MediaLibraryService() {
                     activePlayer.seekTo(currentIndex, pos)
                     if (wasPlaying) activePlayer.play()
                     onSwapCommitted?.invoke()
+                    AndroidConnectHost.onQueueChanged()
                     refreshCustomLayouts()
                     swappingMediaId = null
                     return@launch
@@ -3076,6 +3138,7 @@ class PlaybackService : MediaLibraryService() {
                 activePlayer.seekTo(currentIndex, pos)
                 if (wasPlaying) activePlayer.play()
                 onSwapCommitted?.invoke()
+                AndroidConnectHost.onQueueChanged()
                 onTrackBecameCurrent(
                     targetMediaItem,
                     previousEnded = false,
@@ -3167,6 +3230,7 @@ class PlaybackService : MediaLibraryService() {
                 // Adopt incoming player cleanly
                 adoptPlayerForVersionSwap(outgoing = activePlayer, incoming = standbyPlayer)
                 onSwapCommitted?.invoke()
+                AndroidConnectHost.onQueueChanged()
             } finally {
                 loudnessA.setBlendTrim(1f)
                 loudnessB.setBlendTrim(1f)
@@ -10431,13 +10495,17 @@ class PlaybackService : MediaLibraryService() {
                     val bundle = args.getBundle(EXTRA_SWAP_MEDIA_ITEM)
                     if (bundle != null) {
                         val targetSong = songFromBundle(bundle)
-                        // The listener's own choice outranks the video-to-track setting.
-                        if (targetSong.isVideo) {
-                            MusicOnlyPlayback.keep(targetSong.videoId)
+                        if (desktopConnectPlayback.active) {
+                            desktopConnectPlayback.swapTrackVersion(targetSong)
                         } else {
-                            session.player.currentMediaItem?.mediaId?.let(MusicOnlyPlayback::letGo)
+                            // The listener's own choice outranks the video-to-track setting.
+                            if (targetSong.isVideo) {
+                                MusicOnlyPlayback.keep(targetSong.videoId)
+                            } else {
+                                session.player.currentMediaItem?.mediaId?.let(MusicOnlyPlayback::letGo)
+                            }
+                            smoothSwapCurrentTrackVersion(targetSong.toMediaItem())
                         }
-                        smoothSwapCurrentTrackVersion(targetSong.toMediaItem())
                     }
                 }
                 ACTION_QUEUE_DRAG -> {

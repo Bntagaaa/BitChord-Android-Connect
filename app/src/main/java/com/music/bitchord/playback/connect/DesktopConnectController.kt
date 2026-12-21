@@ -12,6 +12,7 @@ import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectFailureReason
 import com.music.bitchord.data.connect.ConnectHostInfo
+import com.music.bitchord.data.connect.ConnectKaraokeState
 import com.music.bitchord.data.connect.ConnectPairLink
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectSecureChannel
@@ -19,6 +20,7 @@ import com.music.bitchord.data.connect.ConnectV2AuthRequest
 import com.music.bitchord.data.connect.HostIdentityMismatchException
 import com.music.bitchord.data.connect.ProtocolIncompatibleException
 import com.music.bitchord.playback.cast.CastController
+import com.music.bitchord.ui.player.KaraokeStem
 import com.music.bitchord.wear.WearBridge
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -151,6 +153,10 @@ object DesktopConnectController {
     /** The connected PC's volume, 0..1. */
     private val _volume = MutableStateFlow(1f)
     val volume: StateFlow<Float> = _volume.asStateFlow()
+
+    /** The connected PC's karaoke state, or null when disconnected / unsupported by peer. */
+    private val _remoteKaraoke = MutableStateFlow<ConnectKaraokeState?>(null)
+    val remoteKaraoke: StateFlow<ConnectKaraokeState?> = _remoteKaraoke.asStateFlow()
 
     private val lock = Any()
     private val savedDevices = LinkedHashMap<String, SavedDesktopDevice>()
@@ -653,6 +659,7 @@ object DesktopConnectController {
     }
 
     internal fun onDisconnected(errorMessage: String? = null, unauthorizedDeviceId: String? = null) {
+        _remoteKaraoke.value = null
         if (unauthorizedDeviceId != null) {
             synchronized(lock) {
                 savedDevices.remove(unauthorizedDeviceId)
@@ -672,6 +679,18 @@ object DesktopConnectController {
 
     internal fun onRemoteVolume(level: Float) {
         _volume.value = level.coerceIn(0f, 1f)
+    }
+
+    internal fun onRemoteKaraoke(state: ConnectKaraokeState?) {
+        _remoteKaraoke.value = state?.sanitized()
+    }
+
+    fun setRemoteKaraokeEnabled(on: Boolean) {
+        playback?.setRemoteKaraokeEnabled(on)
+    }
+
+    fun setRemoteKaraokeLevel(stem: KaraokeStem, value: Float) {
+        playback?.setRemoteKaraokeLevel(stem, value)
     }
 
     private fun formatPairError(err: Throwable): String = when (err) {

@@ -31,6 +31,8 @@ import com.music.bitchord.playback.audio.bitperfect.BitPerfectOutput
 import com.music.bitchord.playback.audio.bitperfect.DacVolume
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.playback.connect.DesktopConnectController
+import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toKaraokeMix
+import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toKaraokeStatus
 import com.music.bitchord.ui.components.backdrop.backdrops.SnapshotBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.rememberSnapshotBackdrop
 import com.music.bitchord.ui.components.backdrop.backdrops.snapshotBackdropSource
@@ -125,18 +127,62 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
         override fun setLastPlayerScreen(value: LastPlayerScreen) = AppSettings.setLastPlayerScreen(value)
         override fun setLyricsOffsetMs(value: Int) = AppSettings.setLyricsOffsetMs(value)
-        override val karaokeFeature get() = AppSettings.karaokeFeature
-        override val karaokeEnabled get() = AppSettings.karaokeEnabled
-        override val karaokeMix get() = AppSettings.karaokeMix
-        override val karaokeStatus get() = AppSettings.karaokeStatus
-        override val karaokeUnsupported get() = com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported
+        override val karaokeFeature: StateFlow<Boolean> = combine(
+            DesktopConnectController.state,
+            DesktopConnectController.remoteKaraoke,
+            AppSettings.karaokeFeature,
+        ) { connect, remote, local ->
+            if (connect.connected) local || remote != null else local
+        }.stateIn(scope, SharingStarted.Eagerly, AppSettings.karaokeFeature.value)
+
+        override val karaokeEnabled: StateFlow<Boolean> = combine(
+            DesktopConnectController.state,
+            DesktopConnectController.remoteKaraoke,
+            AppSettings.karaokeEnabled,
+        ) { connect, remote, local ->
+            if (connect.connected) remote?.enabled ?: false else local
+        }.stateIn(scope, SharingStarted.Eagerly, AppSettings.karaokeEnabled.value)
+
+        override val karaokeMix: StateFlow<KaraokeMix> = combine(
+            DesktopConnectController.state,
+            DesktopConnectController.remoteKaraoke,
+            AppSettings.karaokeMix,
+        ) { connect, remote, local ->
+            if (connect.connected) remote?.toKaraokeMix() ?: local else local
+        }.stateIn(scope, SharingStarted.Eagerly, AppSettings.karaokeMix.value)
+
+        override val karaokeStatus: StateFlow<KaraokeStatus> = combine(
+            DesktopConnectController.state,
+            DesktopConnectController.remoteKaraoke,
+            AppSettings.karaokeStatus,
+        ) { connect, remote, local ->
+            if (connect.connected) remote?.status?.toKaraokeStatus() ?: KaraokeStatus.Off else local
+        }.stateIn(scope, SharingStarted.Eagerly, AppSettings.karaokeStatus.value)
+
+        override val karaokeUnsupported: StateFlow<Boolean> = combine(
+            DesktopConnectController.state,
+            com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported,
+        ) { connect, local ->
+            if (connect.connected) false else local
+        }.stateIn(scope, SharingStarted.Eagerly, com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value)
+
         override fun setKaraokeEnabled(on: Boolean) {
+            if (DesktopConnectController.state.value.connected) {
+                DesktopConnectController.setRemoteKaraokeEnabled(on)
+                return
+            }
             // A phone that can't run it never switches it on; the button says why instead.
             AppSettings.karaokeEnabled.value = on && AppSettings.karaokeFeature.value &&
                 !com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value
         }
-        override fun setKaraokeLevel(stem: com.music.bitchord.ui.player.KaraokeStem, value: Float) =
+
+        override fun setKaraokeLevel(stem: com.music.bitchord.ui.player.KaraokeStem, value: Float) {
+            if (DesktopConnectController.state.value.connected) {
+                DesktopConnectController.setRemoteKaraokeLevel(stem, value)
+                return
+            }
             AppSettings.setKaraokeLevel(stem, value)
+        }
         override fun setMixViewOpen(open: Boolean) {
             AppSettings.mixViewOpen.value = open
         }

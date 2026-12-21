@@ -8,12 +8,14 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import com.music.bitchord.data.connect.ConnectClientFrame
+import com.music.bitchord.data.connect.ConnectKaraokeState
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectServerFrame
 import com.music.bitchord.data.connect.ConnectTrack
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.applyRemoteDurationToTimeline
 import com.music.bitchord.playback.cast.CastSink
 import com.music.bitchord.playback.cast.RemoteSpeaker
@@ -25,6 +27,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -272,6 +275,96 @@ class DesktopConnectPlaybackTest {
         playback.onWelcomeMain(device, frame)
 
         assertTrue(sentFrames.isEmpty())
+    }
+
+    @Test
+    fun swapTrackVersionEmitsActionSwapVersionWithVideoMetadata() {
+        val sentFrames = mutableListOf<ConnectClientFrame>()
+        val playback = DesktopConnectPlayback(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            localPlayer = { null },
+            onChanged = {},
+            say = {},
+        ).apply {
+            controlSenderOverride = { sentFrames += it }
+        }
+        val device = SavedDesktopDevice(
+            deviceId = "pc-swap",
+            name = "My PC",
+            host = "192.168.1.12",
+            port = ConnectProtocol.DEFAULT_PORT,
+            token = "tok",
+        )
+        playback.onWelcomeMain(
+            device,
+            ConnectServerFrame(
+                type = ConnectProtocol.FRAME_WELCOME,
+                deviceId = device.deviceId,
+                deviceName = device.name,
+                state = ConnectPlaybackState(
+                    seq = 1L,
+                    track = ConnectTrack(videoId = "audio-1", title = "Song", artist = "Artist", isVideo = false),
+                ),
+            ),
+        )
+        sentFrames.clear()
+
+        playback.swapTrackVersion(
+            Song(videoId = "video-1", title = "Song MV", artist = "Artist", isVideo = true),
+        )
+
+        assertEquals(1, sentFrames.size)
+        val frame = sentFrames.single()
+        assertEquals(ConnectProtocol.ACTION_SWAP_VERSION, frame.action)
+        assertEquals("video-1", frame.videoId)
+        assertEquals(true, frame.isVideo)
+        assertEquals("video-1", frame.track?.videoId)
+        assertEquals(true, frame.track?.isVideo)
+    }
+
+    @Test
+    fun setRemoteKaraokeEnabledSendsActionSetKaraokeWithoutEnablingLocalKaraoke() {
+        val sentFrames = mutableListOf<ConnectClientFrame>()
+        val playback = DesktopConnectPlayback(
+            scope = CoroutineScope(Dispatchers.Unconfined),
+            localPlayer = { null },
+            onChanged = {},
+            say = {},
+        ).apply {
+            controlSenderOverride = { sentFrames += it }
+        }
+        AppSettings.karaokeEnabled.value = false
+        val device = SavedDesktopDevice(
+            deviceId = "pc-karaoke",
+            name = "My PC",
+            host = "192.168.1.13",
+            port = ConnectProtocol.DEFAULT_PORT,
+            token = "tok",
+        )
+        playback.onWelcomeMain(
+            device,
+            ConnectServerFrame(
+                type = ConnectProtocol.FRAME_WELCOME,
+                deviceId = device.deviceId,
+                deviceName = device.name,
+                state = ConnectPlaybackState(
+                    seq = 1L,
+                    track = ConnectTrack(videoId = "vid-k", title = "Track", artist = "Artist"),
+                    karaoke = ConnectKaraokeState(enabled = false, vocals = 0.2f),
+                ),
+            ),
+        )
+        sentFrames.clear()
+
+        playback.setRemoteKaraokeEnabled(true)
+
+        assertFalse(AppSettings.karaokeEnabled.value)
+        assertEquals(1, sentFrames.size)
+        val frame = sentFrames.single()
+        assertEquals(ConnectProtocol.ACTION_SET_KARAOKE, frame.action)
+        assertNotNull(frame.karaoke)
+        assertTrue(frame.karaoke!!.enabled)
+        assertEquals(ConnectProtocol.KARAOKE_PREPARING, frame.karaoke!!.status)
     }
 
     private class UnsetDurationTimeline(private val count: Int) : Timeline() {

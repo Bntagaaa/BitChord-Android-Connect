@@ -17,6 +17,7 @@ import com.music.bitchord.data.connect.ConnectClientFrame
 import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectHostInfo
+import com.music.bitchord.data.connect.ConnectKaraokeState
 import com.music.bitchord.data.connect.ConnectPlaybackState
 import com.music.bitchord.data.connect.ConnectProtocol
 import com.music.bitchord.data.connect.ConnectQueueState
@@ -27,13 +28,17 @@ import com.music.bitchord.data.connect.ConnectV2AuthRequest
 import com.music.bitchord.data.connect.ConnectV2AuthResponse
 import com.music.bitchord.data.connect.IncomingOutputHandoff
 import com.music.bitchord.data.connect.PairingGuard
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.fromWireRepeat
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.isLocalOnlySong
+import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.snapshotLocalKaraokeState
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toAndroidSong
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toConnectTrack
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toWireRepeat
+import com.music.bitchord.playback.karaoke.KaraokeDevice
 import com.music.bitchord.playback.toMediaItem
 import com.music.bitchord.playback.toSong
+import com.music.bitchord.ui.player.KaraokeStem
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -194,6 +199,7 @@ object AndroidConnectHost {
     @Volatile private var appContext: Context? = null
     @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var playerProvider: (() -> ExoPlayer?)? = null
+    @Volatile private var versionSwapHandler: ((track: ConnectTrack?, isVideo: Boolean?) -> Unit)? = null
     @Volatile private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     @Volatile private var boundPort: Int = ConnectProtocol.DEFAULT_PORT
     @Volatile private var nsdRegistration: NsdManager.RegistrationListener? = null
@@ -260,10 +266,15 @@ object AndroidConnectHost {
     }
 
     @Synchronized
-    fun start(context: Context, player: () -> ExoPlayer?) {
+    fun start(
+        context: Context,
+        player: () -> ExoPlayer?,
+        onVersionSwap: ((track: ConnectTrack?, isVideo: Boolean?) -> Unit)? = null,
+    ) {
         val app = context.applicationContext
         appContext = app
         playerProvider = player
+        versionSwapHandler = onVersionSwap
         startListenerInternal(app)
     }
 
@@ -979,7 +990,17 @@ object AndroidConnectHost {
                     player.prepare()
                     message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
                     if (message.play != false) player.play() else player.pause()
+                    message.karaoke?.let { applyRemoteKaraoke(it.sanitized()) }
                 }
+            }
+            ConnectProtocol.ACTION_CLAIM_OUTPUT -> {
+                message.karaoke?.let { applyRemoteKaraoke(it.sanitized()) }
+            }
+            ConnectProtocol.ACTION_SWAP_VERSION -> {
+                versionSwapHandler?.invoke(message.track?.sanitized(), message.isVideo)
+            }
+            ConnectProtocol.ACTION_SET_KARAOKE -> {
+                message.karaoke?.let { applyRemoteKaraoke(it.sanitized()) }
             }
             ConnectProtocol.ACTION_JUMP_TO -> {
                 val vid = message.videoId?.trim()?.take(128)?.takeIf { it.isNotBlank() } ?: return
@@ -992,6 +1013,14 @@ object AndroidConnectHost {
             }
         }
         onPlaybackChanged()
+    }
+
+    private fun applyRemoteKaraoke(k: ConnectKaraokeState) {
+        AppSettings.setKaraokeLevel(KaraokeStem.Vocals, k.vocals)
+        AppSettings.setKaraokeLevel(KaraokeStem.Drums, k.drums)
+        AppSettings.setKaraokeLevel(KaraokeStem.Bass, k.bass)
+        AppSettings.setKaraokeLevel(KaraokeStem.Other, k.other)
+        AppSettings.karaokeEnabled.value = k.enabled && !KaraokeDevice.unsupported.value
     }
 
     private fun buildStateFrame(
@@ -1037,6 +1066,7 @@ object AndroidConnectHost {
             sessionId = sessionId,
             sessionEpoch = epoch,
             ownerDeviceId = deviceId,
+            karaoke = snapshotLocalKaraokeState(),
         )
     }
 
