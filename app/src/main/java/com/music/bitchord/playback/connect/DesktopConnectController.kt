@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import com.music.bitchord.auth.EncryptedPrefs
+import com.music.bitchord.data.connect.ConnectAutomixState
 import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
 import com.music.bitchord.data.connect.ConnectFailureReason
@@ -157,6 +158,15 @@ object DesktopConnectController {
     /** The connected PC's karaoke state, or null when disconnected / unsupported by peer. */
     private val _remoteKaraoke = MutableStateFlow<ConnectKaraokeState?>(null)
     val remoteKaraoke: StateFlow<ConnectKaraokeState?> = _remoteKaraoke.asStateFlow()
+
+    private val _remoteShuffle = MutableStateFlow<Boolean?>(null)
+    val remoteShuffle: StateFlow<Boolean?> = _remoteShuffle.asStateFlow()
+
+    private val _remoteAutoplay = MutableStateFlow<Boolean?>(null)
+    val remoteAutoplay: StateFlow<Boolean?> = _remoteAutoplay.asStateFlow()
+
+    private val _remoteAutomix = MutableStateFlow<ConnectAutomixState?>(null)
+    val remoteAutomix: StateFlow<ConnectAutomixState?> = _remoteAutomix.asStateFlow()
 
     private val lock = Any()
     private val savedDevices = LinkedHashMap<String, SavedDesktopDevice>()
@@ -660,6 +670,9 @@ object DesktopConnectController {
 
     internal fun onDisconnected(errorMessage: String? = null, unauthorizedDeviceId: String? = null) {
         _remoteKaraoke.value = null
+        _remoteShuffle.value = null
+        _remoteAutoplay.value = null
+        _remoteAutomix.value = null
         if (unauthorizedDeviceId != null) {
             synchronized(lock) {
                 savedDevices.remove(unauthorizedDeviceId)
@@ -691,6 +704,30 @@ object DesktopConnectController {
 
     fun setRemoteKaraokeLevel(stem: KaraokeStem, value: Float) {
         playback?.setRemoteKaraokeLevel(stem, value)
+    }
+
+    internal fun onRemoteShuffle(enabled: Boolean?) {
+        _remoteShuffle.value = enabled
+    }
+
+    internal fun onRemoteAutoplay(enabled: Boolean?) {
+        _remoteAutoplay.value = enabled
+    }
+
+    internal fun onRemoteAutomix(state: ConnectAutomixState?) {
+        _remoteAutomix.value = state?.sanitized()
+    }
+
+    fun setRemoteShuffle(enabled: Boolean) {
+        playback?.setRemoteShuffle(enabled)
+    }
+
+    fun setRemoteAutoplay(enabled: Boolean) {
+        playback?.setRemoteAutoplay(enabled)
+    }
+
+    fun setRemoteAutomixEnabled(on: Boolean) {
+        playback?.setRemoteAutomixEnabled(on)
     }
 
     private fun formatPairError(err: Throwable): String = when (err) {

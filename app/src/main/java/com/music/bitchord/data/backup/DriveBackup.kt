@@ -211,8 +211,8 @@ object DriveBackup {
      * The first half of connecting: a token straight away if this phone has
      * already granted one, or the consent sheet for the screen to show.
      */
-    suspend fun beginSignIn(context: Context): DriveAuth.Outcome =
-        DriveAuth.authorize(context, _settings.value.account)
+    suspend fun beginSignIn(context: Context, account: String? = _settings.value.account): DriveAuth.Outcome =
+        DriveAuth.authorize(context, account)
 
     /** The second half, once the sheet has been answered. */
     suspend fun finishSignIn(context: Context, data: Intent?) {

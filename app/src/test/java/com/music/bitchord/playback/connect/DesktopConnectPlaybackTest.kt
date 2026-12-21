@@ -367,6 +367,69 @@ class DesktopConnectPlaybackTest {
         assertEquals(ConnectProtocol.KARAOKE_PREPARING, frame.karaoke!!.status)
     }
 
+    @Test
+    fun snapshotLocalKaraokeStateReflectsKaraokeFeatureSetting() {
+        val previous = AppSettings.karaokeFeature.value
+        try {
+            AppSettings.karaokeFeature.value = false
+            assertFalse(DesktopConnectPlayback.snapshotLocalKaraokeState().featureEnabled)
+            AppSettings.karaokeFeature.value = true
+            assertTrue(DesktopConnectPlayback.snapshotLocalKaraokeState().featureEnabled)
+        } finally {
+            AppSettings.karaokeFeature.value = previous
+        }
+    }
+
+    @Test
+    fun remoteDurationTimelineClearsPlaceholderSoQueueOrderTimelinePreservesDurationAndSeek() {
+        val placeholderRaw = object : Timeline() {
+            override fun getWindowCount(): Int = 1
+            override fun getPeriodCount(): Int = 1
+            override fun getWindow(windowIndex: Int, window: Window, defaultPositionProjectionUs: Long): Window =
+                window.set(
+                    windowIndex,
+                    MediaItem.Builder().setMediaId("remote-1").build(),
+                    null,
+                    C.TIME_UNSET,
+                    C.TIME_UNSET,
+                    C.TIME_UNSET,
+                    /* isSeekable = */ false,
+                    /* isDynamic = */ true,
+                    null,
+                    0L,
+                    C.TIME_UNSET,
+                    windowIndex,
+                    windowIndex,
+                    0L,
+                ).apply { isPlaceholder = true }
+
+            override fun getPeriod(periodIndex: Int, period: Period, setIds: Boolean): Period =
+                period.set(periodIndex, periodIndex, periodIndex, C.TIME_UNSET, 0L).apply { isPlaceholder = true }
+
+            override fun getIndexOfPeriod(uid: Any): Int = (uid as? Int) ?: C.INDEX_UNSET
+            override fun getUidOfPeriod(periodIndex: Int): Any = periodIndex
+        }
+        val speaker = FakeRemoteSpeaker(active = true, durationMs = 190_000L)
+        val remoteWrapped = applyRemoteDurationToTimeline(
+            timeline = placeholderRaw,
+            cast = speaker,
+            currentMediaItemIndex = 0,
+            currentPeriodIndex = 0,
+        )
+        val queueWrapped = com.music.bitchord.playback.QueueOrderTimeline(
+            timeline = remoteWrapped,
+            current = 0,
+        )
+        val window = queueWrapped.getWindow(0, Timeline.Window())
+        assertEquals(190_000L, window.durationMs)
+        assertTrue(window.isSeekable)
+        assertFalse(window.isDynamic)
+        assertFalse(window.isPlaceholder)
+        val period = queueWrapped.getPeriod(0, Timeline.Period())
+        assertEquals(Util.msToUs(190_000L), period.durationUs)
+        assertFalse(period.isPlaceholder)
+    }
+
     private class UnsetDurationTimeline(private val count: Int) : Timeline() {
         override fun getWindowCount(): Int = count
         override fun getPeriodCount(): Int = count

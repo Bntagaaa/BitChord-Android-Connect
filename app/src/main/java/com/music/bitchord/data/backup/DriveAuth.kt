@@ -1,6 +1,7 @@
 package com.music.bitchord.data.backup
 
 import android.accounts.Account
+import android.accounts.AccountManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -8,6 +9,7 @@ import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.AccountPicker
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.Scope
@@ -53,6 +55,21 @@ object DriveAuth {
     /** Whether this device has Google Play services to sign in with at all. */
     fun available(context: Context): Boolean =
         GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+
+    /**
+     * Explicit system account picker so connecting after disconnect lets the
+     * listener pick any Google account instead of silently reusing a cached grant.
+     */
+    fun accountPickerIntent(): Intent = AccountPicker.newChooseAccountIntent(
+        AccountPicker.AccountChooserOptions.Builder()
+            .setAllowableAccountsTypes(listOf(ACCOUNT_TYPE))
+            .setAlwaysShowAccountPicker(true)
+            .build(),
+    )
+
+    /** The email returned by [accountPickerIntent], or null if cancelled/missing. */
+    fun pickedAccountEmail(data: Intent?): String? =
+        data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.trim()?.takeIf { it.isNotEmpty() }
 
     /**
      * A token for [account], or the sheet that will get one.

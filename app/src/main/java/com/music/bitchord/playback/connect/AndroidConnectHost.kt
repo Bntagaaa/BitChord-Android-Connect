@@ -13,6 +13,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.auth.EncryptedPrefs
 import com.music.bitchord.data.connect.ConnectApiError
+import com.music.bitchord.data.connect.ConnectAutomixState
 import com.music.bitchord.data.connect.ConnectClientFrame
 import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
@@ -29,8 +30,11 @@ import com.music.bitchord.data.connect.ConnectV2AuthResponse
 import com.music.bitchord.data.connect.IncomingOutputHandoff
 import com.music.bitchord.data.connect.PairingGuard
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.playback.MusicOnlyPlayback
+import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.fromWireRepeat
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.isLocalOnlySong
+import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.snapshotLocalAutomixState
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.snapshotLocalKaraokeState
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toAndroidSong
 import com.music.bitchord.playback.connect.DesktopConnectPlayback.Companion.toConnectTrack
@@ -200,6 +204,10 @@ object AndroidConnectHost {
     @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var playerProvider: (() -> ExoPlayer?)? = null
     @Volatile private var versionSwapHandler: ((track: ConnectTrack?, isVideo: Boolean?) -> Unit)? = null
+    @Volatile private var repeatHandler: ((Int) -> Unit)? = null
+    @Volatile private var shuffleHandler: ((Boolean) -> Unit)? = null
+    @Volatile private var autoplayHandler: ((Boolean) -> Unit)? = null
+    @Volatile private var automixHandler: ((Boolean) -> Unit)? = null
     @Volatile private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     @Volatile private var boundPort: Int = ConnectProtocol.DEFAULT_PORT
     @Volatile private var nsdRegistration: NsdManager.RegistrationListener? = null
@@ -270,11 +278,19 @@ object AndroidConnectHost {
         context: Context,
         player: () -> ExoPlayer?,
         onVersionSwap: ((track: ConnectTrack?, isVideo: Boolean?) -> Unit)? = null,
+        onSetRepeat: ((Int) -> Unit)? = null,
+        onSetShuffle: ((Boolean) -> Unit)? = null,
+        onSetAutoplay: ((Boolean) -> Unit)? = null,
+        onSetAutomix: ((Boolean) -> Unit)? = null,
     ) {
         val app = context.applicationContext
         appContext = app
         playerProvider = player
         versionSwapHandler = onVersionSwap
+        repeatHandler = onSetRepeat
+        shuffleHandler = onSetShuffle
+        autoplayHandler = onSetAutoplay
+        automixHandler = onSetAutomix
         startListenerInternal(app)
     }
 
@@ -979,16 +995,35 @@ object AndroidConnectHost {
                 else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
             }
             ConnectProtocol.ACTION_SET_VOLUME -> message.volume?.let { setMediaVolume(it.coerceIn(0f, 1f)) }
-            ConnectProtocol.ACTION_SET_REPEAT -> message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
-            ConnectProtocol.ACTION_SET_SHUFFLE -> message.shuffle?.let { player.shuffleModeEnabled = it }
+            ConnectProtocol.ACTION_SET_REPEAT -> message.repeatMode?.let { mode ->
+                val mapped = fromWireRepeat(mode)
+                repeatHandler?.invoke(mapped) ?: run { player.repeatMode = mapped }
+            }
+            ConnectProtocol.ACTION_SET_SHUFFLE -> message.shuffle?.let { desired ->
+                shuffleHandler?.invoke(desired)
+            }
+            ConnectProtocol.ACTION_SET_AUTOPLAY -> message.autoplay?.let { desired ->
+                autoplayHandler?.invoke(desired)
+            }
+            ConnectProtocol.ACTION_SET_AUTOMIX -> message.automix?.let { state ->
+                automixHandler?.invoke(state.enabled)
+            }
             ConnectProtocol.ACTION_LOAD_QUEUE -> {
                 val tracks = message.tracks.orEmpty().take(ConnectProtocol.MAX_QUEUE_ITEMS).map(ConnectTrack::sanitized)
                 if (tracks.isNotEmpty()) {
                     val idx = (message.index ?: 0).coerceIn(0, tracks.lastIndex)
+                    if (tracks[idx].isVideo) {
+                        MusicOnlyPlayback.keep(tracks[idx].videoId)
+                    }
                     val items = tracks.map { it.toAndroidSong().toMediaItem() }
                     player.setMediaItems(items, idx, (message.positionMs ?: 0L).coerceAtLeast(0L))
                     player.prepare()
-                    message.repeatMode?.let { player.repeatMode = fromWireRepeat(it) }
+                    message.repeatMode?.let { mode ->
+                        val mapped = fromWireRepeat(mode)
+                        repeatHandler?.invoke(mapped) ?: run { player.repeatMode = mapped }
+                    }
+                    message.shuffle?.let { desired -> shuffleHandler?.invoke(desired) }
+                    message.autoplay?.let { desired -> autoplayHandler?.invoke(desired) }
                     if (message.play != false) player.play() else player.pause()
                     message.karaoke?.let { applyRemoteKaraoke(it.sanitized()) }
                 }
@@ -1020,7 +1055,8 @@ object AndroidConnectHost {
         AppSettings.setKaraokeLevel(KaraokeStem.Drums, k.drums)
         AppSettings.setKaraokeLevel(KaraokeStem.Bass, k.bass)
         AppSettings.setKaraokeLevel(KaraokeStem.Other, k.other)
-        AppSettings.karaokeEnabled.value = k.enabled && !KaraokeDevice.unsupported.value
+        AppSettings.karaokeEnabled.value =
+            k.enabled && AppSettings.karaokeFeature.value && !KaraokeDevice.unsupported.value
     }
 
     private fun buildStateFrame(
@@ -1062,11 +1098,13 @@ object AndroidConnectHost {
             durationMs = player?.duration?.takeIf { it > 0L } ?: 0L,
             volume = currentMediaVolume(),
             repeatMode = toWireRepeat(player?.repeatMode ?: Player.REPEAT_MODE_OFF),
-            shuffle = player?.shuffleModeEnabled ?: false,
+            shuffle = QueueShuffle.enabled.value,
             sessionId = sessionId,
             sessionEpoch = epoch,
             ownerDeviceId = deviceId,
             karaoke = snapshotLocalKaraokeState(),
+            autoplay = AppSettings.autoplay.value,
+            automix = snapshotLocalAutomixState(),
         )
     }
 

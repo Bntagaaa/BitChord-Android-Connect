@@ -139,11 +139,11 @@ fun DriveBackupScreen(
         }
     }
 
-    fun signIn(then: () -> Unit) {
+    fun signIn(account: String? = settings.account, then: () -> Unit) {
         connectError = null
         scope.launch {
             try {
-                when (val outcome = DriveBackup.beginSignIn(context)) {
+                when (val outcome = DriveBackup.beginSignIn(context, account)) {
                     is DriveAuth.Outcome.Granted -> {
                         DriveBackup.signedIn(context, outcome.accessToken)
                         then()
@@ -159,6 +159,14 @@ fun DriveBackupScreen(
                 connectError = e.message ?: context.getString(R.string.unknown_error)
             }
         }
+    }
+
+    val accountPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { answer ->
+        if (answer.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val email = DriveAuth.pickedAccountEmail(answer.data) ?: return@rememberLauncherForActivityResult
+        signIn(account = email, then = afterConnect)
     }
 
     // The device list is looked up each time the page opens, so it never
@@ -242,14 +250,17 @@ fun DriveBackupScreen(
                     icon = SfIcons.Person,
                     title = stringResource(R.string.drive_connect),
                     subtitle = stringResource(R.string.drive_connect_subtitle),
-                    onClick = { signIn(afterConnect) },
+                    onClick = {
+                        connectError = null
+                        accountPicker.launch(DriveAuth.accountPickerIntent())
+                    },
                 )
                 settings.needsSignIn -> SettingsRow(
                     icon = SfIcons.Warning,
                     title = account,
                     subtitle = stringResource(R.string.drive_sign_in_again_subtitle),
                     value = stringResource(R.string.drive_sign_in_again),
-                    onClick = { signIn {} },
+                    onClick = { signIn(account = account) {} },
                 )
                 else -> SettingsRow(
                     icon = SfIcons.Person,

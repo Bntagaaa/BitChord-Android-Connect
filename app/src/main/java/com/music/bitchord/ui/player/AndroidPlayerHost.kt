@@ -168,6 +168,18 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
 
         override fun setKaraokeEnabled(on: Boolean) {
             if (DesktopConnectController.state.value.connected) {
+                if (on) {
+                    if (!AppSettings.karaokeFeature.value) {
+                        showMessage("Enable Karaoke Mode in Settings on this device first")
+                        return
+                    }
+                    if (DesktopConnectController.remoteKaraoke.value?.featureEnabled == false) {
+                        val pcName = DesktopConnectController.state.value.connectedName
+                            ?.takeIf { it.isNotBlank() } ?: "Desktop"
+                        showMessage("Enable Karaoke Mode in Settings on $pcName first")
+                        return
+                    }
+                }
                 DesktopConnectController.setRemoteKaraokeEnabled(on)
                 return
             }

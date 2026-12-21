@@ -1254,6 +1254,20 @@ private fun BitChordApp(
         }
     }
     val shuffleEnabled by QueueShuffle.enabled.collectAsStateWithLifecycle()
+    val desktopConnectState by DesktopConnectController.state.collectAsStateWithLifecycle()
+    val remoteShuffle by DesktopConnectController.remoteShuffle.collectAsStateWithLifecycle()
+    val remoteAutoplay by DesktopConnectController.remoteAutoplay.collectAsStateWithLifecycle()
+    val remoteAutomix by DesktopConnectController.remoteAutomix.collectAsStateWithLifecycle()
+    val effectiveShuffleEnabled = if (desktopConnectState.connected) {
+        remoteShuffle ?: shuffleEnabled
+    } else {
+        shuffleEnabled
+    }
+    val effectiveAutoplayEnabled = if (desktopConnectState.connected) {
+        remoteAutoplay ?: autoplayEnabled
+    } else {
+        autoplayEnabled
+    }
     // For the version switch's "there is no other version" notice.
     val versionContext = LocalContext.current
     // Tracks whose other cut a switch looked for and didn't find: their menu
@@ -1604,6 +1618,9 @@ private fun BitChordApp(
                 playbackSourceType = song.playbackSourceType,
                 playbackSourceId = song.playbackSourceId,
             )
+            // Mark as a manual video before updating optimistic state so
+            // "Prefer music-only version" doesn't hide or revert the picture.
+            MusicOnlyPlayback.keep(target.videoId)
             // Not while an alignment is still owed: claiming the video here
             // would show a version the player is not playing yet, and would
             // make the switch look finished before it had begun.
@@ -2774,8 +2791,8 @@ private fun BitChordApp(
             repeatMode = player.repeatMode,
             queueRepeatMode = player.queueRepeatMode,
             queuePresentationPending = player.queuePresentationPending,
-            shuffleEnabled = shuffleEnabled,
-            autoplayEnabled = autoplayEnabled,
+            shuffleEnabled = effectiveShuffleEnabled,
+            autoplayEnabled = effectiveAutoplayEnabled,
             signedIn = signedIn,
             likeStatus = likeStatusOf(song),
             onToggleLike = { toggleLikeOf(song) },
@@ -2808,16 +2825,58 @@ private fun BitChordApp(
             queueAutoMixControl = { pillModifier ->
                 val autoMix by AppSettings.smartFadeEnabled.collectAsStateWithLifecycle()
                 val bitPerfectReady by BitPerfectOutput.ready.collectAsStateWithLifecycle()
-                QueueAutoMixPill(
-                    checked = autoMix,
-                    enabled = !bitPerfectReady,
-                    onToggle = {
-                        if (!BitPerfectOutput.ready.value) {
-                            AppSettings.setSmartFadeEnabled(!AppSettings.smartFadeEnabled.value)
-                        }
-                    },
-                    modifier = pillModifier,
-                )
+                if (desktopConnectState.connected) {
+                    val checked = remoteAutomix?.enabled ?: false
+                    QueueAutoMixPill(
+                        checked = checked,
+                        enabled = true,
+                        onToggle = {
+                            if (!checked) {
+                                val pcName = desktopConnectState.connectedName
+                                    ?.takeIf { it.isNotBlank() } ?: "Desktop"
+                                val mix = DesktopConnectController.remoteAutomix.value
+                                if (mix == null) {
+                                    android.widget.Toast.makeText(
+                                        versionContext,
+                                        "$pcName doesn't support remote AutoMix",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@QueueAutoMixPill
+                                }
+                                if (!mix.available) {
+                                    val suffix = mix.unavailableReason?.let { " ($it)" }.orEmpty()
+                                    android.widget.Toast.makeText(
+                                        versionContext,
+                                        "AutoMix is unavailable on $pcName$suffix",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@QueueAutoMixPill
+                                }
+                                if (ListenTogether.state.value.inParty) {
+                                    android.widget.Toast.makeText(
+                                        versionContext,
+                                        "AutoMix is unavailable during Listen Together",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                    return@QueueAutoMixPill
+                                }
+                            }
+                            DesktopConnectController.setRemoteAutomixEnabled(!checked)
+                        },
+                        modifier = pillModifier,
+                    )
+                } else {
+                    QueueAutoMixPill(
+                        checked = autoMix,
+                        enabled = !bitPerfectReady,
+                        onToggle = {
+                            if (!BitPerfectOutput.ready.value) {
+                                AppSettings.setSmartFadeEnabled(!AppSettings.smartFadeEnabled.value)
+                            }
+                        },
+                        modifier = pillModifier,
+                    )
+                }
             },
             onJumpTo = { index ->
                 controller?.let { c ->

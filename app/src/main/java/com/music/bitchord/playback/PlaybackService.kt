@@ -1538,6 +1538,9 @@ class PlaybackService : MediaLibraryService() {
             val previous = lastRepeatMode
             lastRepeatMode = repeatMode
             speakers.onLocalRepeatChanged(repeatMode)
+            if (!desktopConnectPlayback.active) {
+                AndroidConnectHost.onPlaybackChanged()
+            }
             player?.let { WearBridge.republish(this@PlaybackService, it) }
             // Repeat-one makes the "next" track this one again.
             player?.let { activeLoudness().nextMediaId = nextMediaIdOf(it) }
@@ -1791,8 +1794,9 @@ class PlaybackService : MediaLibraryService() {
             combine(
                 AppSettings.karaokeEnabled,
                 AppSettings.karaokeMix,
+                AppSettings.karaokeFeature,
                 DesktopConnectController.state.map { it.connected }.distinctUntilChanged(),
-            ) { _, _, _ -> }.collectLatest {
+            ) { _, _, _, _ -> }.collectLatest {
                 syncKaraoke()
                 if (!desktopConnectPlayback.active) {
                     AndroidConnectHost.onPlaybackChanged()
@@ -1805,6 +1809,18 @@ class PlaybackService : MediaLibraryService() {
                     val changed = AppSettings.karaokeStatus.value != KaraokeStatus.Off
                     AppSettings.karaokeStatus.value = KaraokeStatus.Off
                     if (changed) AndroidConnectHost.onPlaybackChanged()
+                }
+            }
+        }
+        scope.launch {
+            combine(
+                AppSettings.smartFadeEnabled,
+                BitPerfectOutput.ready,
+                AppSettings.autoplay,
+                QueueShuffle.enabled,
+            ) { _, _, _, _ -> }.collect {
+                if (!desktopConnectPlayback.active) {
+                    AndroidConnectHost.onPlaybackChanged()
                 }
             }
         }
@@ -2415,6 +2431,25 @@ class PlaybackService : MediaLibraryService() {
             context = this,
             player = { player },
             onVersionSwap = ::handleRemoteVersionSwap,
+            onSetRepeat = { mode ->
+                AppSettings.setRepeatMode(mode)
+                player?.repeatMode = mode
+                AndroidConnectHost.onPlaybackChanged()
+            },
+            onSetShuffle = { desired ->
+                if (desired != QueueShuffle.enabled.value) toggleShuffleFromSession()
+            },
+            onSetAutoplay = { desired ->
+                setAutoplayInternal(desired)
+            },
+            onSetAutomix = { desired ->
+                if (!desired) {
+                    AppSettings.setSmartFadeEnabled(false)
+                } else if (!BitPerfectOutput.ready.value && !ListenTogether.state.value.inParty) {
+                    AppSettings.setSmartFadeEnabled(true)
+                }
+                AndroidConnectHost.onPlaybackChanged()
+            },
         )
     }
 
@@ -3954,6 +3989,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun toggleShuffleFromSession() {
+        if (desktopConnectPlayback.active) {
+            val next = !(DesktopConnectController.remoteShuffle.value ?: QueueShuffle.enabled.value)
+            desktopConnectPlayback.setRemoteShuffle(next)
+            return
+        }
         if (ListenTogether.state.value.controlsLocked) {
             reportPartyLocked()
             return
@@ -3967,6 +4007,8 @@ class PlaybackService : MediaLibraryService() {
                 desiredShuffle = target,
             )
             if (crossfade?.isTransitioning() != true) applyDeferredBoundedQueueEdit()
+            AndroidConnectHost.onQueueChanged()
+            AndroidConnectHost.onPlaybackChanged()
             return
         }
         // A party's queue is the server's, not the album last played here.
@@ -3974,6 +4016,8 @@ class PlaybackService : MediaLibraryService() {
         // album back in whenever the party plays one of its tracks.
         if (ListenTogether.state.value.inParty) QueueShuffle.clearCanonicalContext()
         player?.let(QueueShuffle::toggle)
+        AndroidConnectHost.onQueueChanged()
+        AndroidConnectHost.onPlaybackChanged()
         refreshCustomLayouts()
     }
 
@@ -4361,6 +4405,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun toggleAutoplayFromNotification() {
+        if (desktopConnectPlayback.active) {
+            val next = !(DesktopConnectController.remoteAutoplay.value ?: AppSettings.autoplay.value)
+            desktopConnectPlayback.setRemoteAutoplay(next)
+            return
+        }
         val party = ListenTogether.state.value
         // A locked guest's toggle would flip their own saved AutoPlay and then be refused
         // by the server; refuse it here, with the host-only notice, before either.
@@ -4369,12 +4418,22 @@ class PlaybackService : MediaLibraryService() {
             return
         }
         val enabled = if (party.inParty) !party.playback.autoplayEnabled else !AppSettings.autoplay.value
+        setAutoplayInternal(enabled)
+    }
+
+    private fun setAutoplayInternal(enabled: Boolean) {
+        val party = ListenTogether.state.value
+        if (party.controlsLocked) {
+            reportPartyLocked()
+            return
+        }
         AppSettings.setAutoplay(enabled)
         if (party.inParty) {
             // The party owns this setting while connected. The state frame
             // wakes whichever connected member currently won the supplier
             // election, including after the host has become unreachable.
             ListenTogether.setAutoplay(enabled)
+            AndroidConnectHost.onPlaybackChanged()
             refreshCustomLayouts()
             return
         }
@@ -4394,6 +4453,8 @@ class PlaybackService : MediaLibraryService() {
             repeatAllStash = emptyList()
             repeatAllStashSeed = null
         }
+        AndroidConnectHost.onQueueChanged()
+        AndroidConnectHost.onPlaybackChanged()
         refreshCustomLayouts()
     }
 
@@ -9725,7 +9786,10 @@ class PlaybackService : MediaLibraryService() {
         private var reportedPlayWhenReady = false
         private var reportedPlaybackState = Player.STATE_IDLE
         private var reportedIsPlaying = false
-        private var reportedDurationMs: Long = C.TIME_UNSET
+        // What the remote speaker last reported so we emit a timeline update whenever
+    // the active track or its duration changes.
+    private var reportedMediaId: String? = null
+    private var reportedDurationMs: Long = C.TIME_UNSET
 
         init {
             cast.sink = this
@@ -9966,6 +10030,11 @@ class PlaybackService : MediaLibraryService() {
                 flags.add(Player.EVENT_IS_PLAYING_CHANGED)
                 listeners.forEach { it.onIsPlayingChanged(playing) }
             }
+            val currentId = currentMediaItem?.mediaId
+            if (currentId != reportedMediaId) {
+                reportedMediaId = currentId
+                reportedDurationMs = C.TIME_UNSET
+            }
             reportedDurationMs = notifyRemoteDurationChange(
                 previousDurationMs = reportedDurationMs,
                 currentDurationMs = getDuration(),
@@ -10005,6 +10074,11 @@ class PlaybackService : MediaLibraryService() {
             val flags = FlagSet.Builder()
                 .add(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
                 .add(Player.EVENT_DEVICE_INFO_CHANGED)
+            val currentId = currentMediaItem?.mediaId
+            if (currentId != reportedMediaId) {
+                reportedMediaId = currentId
+                reportedDurationMs = C.TIME_UNSET
+            }
             reportedDurationMs = notifyRemoteDurationChange(
                 previousDurationMs = reportedDurationMs,
                 currentDurationMs = getDuration(),
@@ -12645,14 +12719,18 @@ internal class RemoteDurationTimeline(
         super.getWindow(windowIndex, window, defaultPositionProjectionUs)
         if (windowIndex == targetWindowIndex) {
             window.durationUs = durationUs
+            window.isSeekable = true
+            window.isDynamic = false
+            window.isPlaceholder = false
         }
         return window
     }
 
     override fun getPeriod(periodIndex: Int, period: Period, setIds: Boolean): Period {
         super.getPeriod(periodIndex, period, setIds)
-        if (periodIndex == targetPeriodIndex && period.durationUs != durationUs) {
+        if (periodIndex == targetPeriodIndex && (period.durationUs != durationUs || period.isPlaceholder)) {
             period.durationUs = durationUs
+            period.isPlaceholder = false
         }
         return period
     }
