@@ -31,7 +31,8 @@
 
 <div align="center">
 
-<img src="Banner.png" alt="BitChord banner" width="100%" />
+<img width="1920" height="1080" alt="Dekstop (2)" src="https://github.com/user-attachments/assets/91e5254b-ec16-4bbd-b1ae-104c0032547f" />
+
 
 <h1><a id="features"></a>Features</h1>
 
