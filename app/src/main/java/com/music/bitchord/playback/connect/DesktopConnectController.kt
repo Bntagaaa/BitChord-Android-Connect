@@ -7,26 +7,33 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
-import com.music.bitchord.data.connect.ConnectApiError
+import com.music.bitchord.auth.EncryptedPrefs
+import com.music.bitchord.data.connect.ConnectCrypto
 import com.music.bitchord.data.connect.ConnectDiscoveryPacket
+import com.music.bitchord.data.connect.ConnectFailureReason
 import com.music.bitchord.data.connect.ConnectHostInfo
 import com.music.bitchord.data.connect.ConnectPairLink
-import com.music.bitchord.data.connect.ConnectPairRequest
-import com.music.bitchord.data.connect.ConnectPairResponse
 import com.music.bitchord.data.connect.ConnectProtocol
+import com.music.bitchord.data.connect.ConnectSecureChannel
+import com.music.bitchord.data.connect.ConnectV2AuthRequest
+import com.music.bitchord.data.connect.HostIdentityMismatchException
+import com.music.bitchord.data.connect.ProtocolIncompatibleException
+import com.music.bitchord.data.connect.CrossControlConnectionState
+import com.music.bitchord.data.connect.canRestoreRemoteOutput
 import com.music.bitchord.playback.cast.CastController
 import com.music.bitchord.wear.WearBridge
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.get
-import io.ktor.client.request.post
-import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
-import io.ktor.http.ContentType
-import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.websocket.CloseReason
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +68,12 @@ data class SavedDesktopDevice(
     val token: String,
     val lastConnectedMs: Long = 0L,
     val pairedClientId: String? = null,
-)
+    val identityFingerprint: String = "",
+    val protocolVersion: Int = 1,
+) {
+    val requiresRepair: Boolean
+        get() = protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION || identityFingerprint.isBlank()
+}
 
 /**
  * Discovery, pairing, and connection state for BitChord PC LAN Connect.
@@ -72,8 +84,21 @@ data class SavedDesktopDevice(
 object DesktopConnectController {
     private const val TAG = "BitChordConnect"
     private const val PREFS_NAME = "bitchord_desktop_connect"
+    private const val PREFS_SECURE_NAME = "bitchord_desktop_connect_secure"
     private const val KEY_CLIENT_ID = "client_id"
     private const val KEY_SAVED_DEVICES = "saved_devices_v1"
+
+    /**
+     * The PC this phone was last controlling as its output. Kept across a
+     * service restart (swiping the app away kills the service, the PC keeps
+     * playing) so the next launch reattaches to it straight away instead of
+     * showing the phone's own stale, paused queue. Cleared only when the user
+     * disconnects or forgets that PC.
+     */
+    private const val KEY_LAST_OUTPUT = "last_output_device_id"
+
+    /** How long a play pressed during a restore waits for the PC before playing here instead. */
+    private const val RESTORE_TIMEOUT_MS = 8_000L
 
     data class Device(
         val id: String,
@@ -84,6 +109,8 @@ object DesktopConnectController {
         val online: Boolean,
         val connecting: Boolean,
         val connected: Boolean,
+        val requiresRepair: Boolean = false,
+        val shortFingerprint: String = "",
     )
 
     data class State(
@@ -92,6 +119,7 @@ object DesktopConnectController {
         val connectedName: String? = null,
         val connectingDeviceId: String? = null,
         val discovering: Boolean = false,
+        val initialized: Boolean = false,
         val pairing: Boolean = false,
         val error: String? = null,
     ) {
@@ -105,6 +133,8 @@ object DesktopConnectController {
         val host: String,
         val port: Int,
         val serviceName: String,
+        val identityFingerprint: String = "",
+        val protocolVersion: Int = ConnectProtocol.VERSION,
     )
 
     private val json = Json {
@@ -118,10 +148,11 @@ object DesktopConnectController {
     private val httpClient by lazy {
         HttpClient(OkHttp) {
             expectSuccess = false
+            install(WebSockets)
             engine {
                 config {
                     connectTimeout(5, TimeUnit.SECONDS)
-                    readTimeout(8, TimeUnit.SECONDS)
+                    readTimeout(0, TimeUnit.SECONDS)
                     writeTimeout(8, TimeUnit.SECONDS)
                 }
             }
@@ -143,37 +174,156 @@ object DesktopConnectController {
     @Volatile private var prefs: SharedPreferences? = null
     @Volatile private var playback: DesktopConnectPlayback? = null
     @Volatile private var started = false
+    @Volatile private var lastOutputDeviceId: String? = null
+
+    /** The playback instance a restore was already attempted for: once per service life. */
+    @Volatile private var restoredFor: DesktopConnectPlayback? = null
+
+    private val startupLog = java.util.logging.Logger.getLogger(TAG)
+    private var startup: Job? = null
 
     fun ensureStarted(context: Context) {
         if (started) return
         synchronized(lock) {
-            if (started) return
+            if (started || startup?.isActive == true) return
             val app = context.applicationContext
-            appContext = app
-            prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            loadSavedDevicesLocked()
-            started = true
-        }
-        val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-        manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = probeSavedDevices()
-        })
-        scope.launch {
-            while (isActive) {
-                if (playback != null && !_state.value.connected) probeSavedDevices()
-                kotlinx.coroutines.delay(4000L)
+            startup = scope.launch {
+                try {
+                    val store = EncryptedPrefs.openForConnect(app, PREFS_SECURE_NAME, PREFS_NAME)
+                    AndroidConnectHost.ensureIdentity(app)
+                    val raw = store.getString(KEY_SAVED_DEVICES, null).orEmpty()
+                    synchronized(lock) {
+                        loadSavedDevicesLocked(raw)
+                        lastOutputDeviceId = store.getString(KEY_LAST_OUTPUT, null)
+                            ?.takeIf { it in savedDevices }
+                        prefs = store
+                        appContext = app
+                        started = true
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control client could not initialize", failure)
+                    _state.update { it.copy(error = "Cross Control secure setup failed. Reopen settings to retry.") }
+                    withContext(Dispatchers.Main) { playback?.endRestore(connected = false) }
+                    return@launch
+                } catch (failure: LinkageError) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control client is unavailable on this Android runtime", failure)
+                    _state.update { it.copy(error = "Cross Control is unavailable on this Android device.") }
+                    withContext(Dispatchers.Main) { playback?.endRestore(connected = false) }
+                    return@launch
+                }
+
+                try {
+                    val manager = app.getSystemService(android.net.ConnectivityManager::class.java)
+                    manager?.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: android.net.Network) = probeSavedDevices()
+                    })
+                } catch (failure: Exception) {
+                    startupLog.log(java.util.logging.Level.WARNING, "Cross Control network callback registration failed", failure)
+                }
+                _state.update { it.copy(initialized = true, error = null) }
+                publishDevices()
+                withContext(Dispatchers.Main) { maybeRestoreLastOutput() }
+                while (isActive) {
+                    if (playback != null && !_state.value.connected) probeSavedDevices()
+                    kotlinx.coroutines.delay(4000L)
+                }
             }
         }
-        publishDevices()
     }
 
     fun attach(target: DesktopConnectPlayback) {
         playback = target
+        if (!started) {
+            // Whether this phone was controlling a PC is not known until the
+            // saved devices load; until then a play must not start the phone's
+            // own copy of a song the PC may still be playing.
+            target.beginRestore(RESTORE_TIMEOUT_MS)
+        } else {
+            maybeRestoreLastOutput()
+        }
         probeSavedDevices()
     }
 
     fun detach(target: DesktopConnectPlayback) {
-        if (playback === target) playback = null
+        if (playback === target) {
+            playback = null
+            if (restoredFor === target) restoredFor = null
+            // A service teardown drops the WebSocket without pausing the PC,
+            // so clear the live connection state (keeping lastOutputDeviceId)
+            // so the next service instance in a warm process knows to reconnect.
+            if (_state.value.connected || _state.value.connecting) {
+                _state.update {
+                    it.copy(
+                        connectedDeviceId = null,
+                        connectedName = null,
+                        connectingDeviceId = null,
+                    )
+                }
+                publishDevices()
+            }
+        } else if (restoredFor === target) {
+            restoredFor = null
+        }
+    }
+
+    /**
+     * Called when our own UI reconnects to the MediaSession (for example after
+     * the app was closed or backgrounded and reopened). If the WebSocket dropped
+     * while the service stayed alive, immediately restore the last PC output
+     * instead of waiting for the 4-second probe loop.
+     */
+    fun onAppForegrounded() {
+        val target = playback ?: return
+        if (!started || target.active || _state.value.connected || _state.value.connecting) return
+        if (lastOutputDeviceId != null) {
+            restoredFor = null
+            maybeRestoreLastOutput()
+        }
+        probeSavedDevices()
+    }
+
+    /**
+     * Reattaches to the PC this phone was controlling before its service went
+     * away, without waiting for the periodic probe (which needs the PC to
+     * report it is playing and the phone to stay idle the whole time). Runs
+     * on the main thread, once per playback instance.
+     */
+    private fun maybeRestoreLastOutput() {
+        val target = playback ?: return
+        if (!started || restoredFor === target) return
+        restoredFor = target
+        val deviceId = lastOutputDeviceId
+        val device = deviceId?.let { synchronized(lock) { savedDevices[it] } }
+        val state = _state.value
+        val eligible = device != null && !device.requiresRepair && canRestoreRemoteOutput(
+            savedOutputId = deviceId,
+            autoReconnect = true,
+            connectionState = when {
+                state.connected -> CrossControlConnectionState.CONNECTED
+                state.connecting -> CrossControlConnectionState.CONNECTING
+                else -> CrossControlConnectionState.DISCONNECTED
+            },
+            locallyBusy = target.locallyBusy() || CastController.state.value.casting || WearBridge.watchOutput.value.active,
+            hasIncomingController = AndroidConnectHost.state.value.connectedClientsCount > 0,
+        )
+        if (!eligible) {
+            target.endRestore(connected = false)
+            return
+        }
+        target.beginRestore(RESTORE_TIMEOUT_MS)
+        connect(deviceId)
+    }
+
+    private fun rememberLastOutput(deviceId: String?) {
+        lastOutputDeviceId = deviceId
+        val store = prefs ?: return
+        runCatching {
+            store.edit().apply {
+                if (deviceId == null) remove(KEY_LAST_OUTPUT) else putString(KEY_LAST_OUTPUT, deviceId)
+            }.apply()
+        }
     }
 
     /**
@@ -289,6 +439,8 @@ object DesktopConnectController {
                     host = senderIp,
                     port = port,
                     serviceName = "udp-${msg.deviceId}",
+                    identityFingerprint = ConnectPairLink.normalizeFingerprint(msg.identityFingerprint).orEmpty(),
+                    protocolVersion = msg.protocolVersion,
                 )
             }
         }
@@ -306,19 +458,31 @@ object DesktopConnectController {
         }
     }
 
-    /** Connects to an already-paired PC using its saved bearer token. */
+    internal fun localClientId(): String = getOrCreateClientId()
+
+    internal fun localIdentity(): ConnectCrypto.IdentityKeyPair {
+        val app = checkNotNull(appContext) { "Cross Control client is unavailable" }
+        return AndroidConnectHost.ensureIdentity(app)
+    }
+
+    /** Connects to an already-paired PC using its saved v2 pairing secret & pinned identity. */
     fun connect(deviceId: String) {
-        val saved = synchronized(lock) {
+        val candidate = synchronized(lock) {
             val base = savedDevices[deviceId] ?: return
             val live = discoveredDevices[deviceId]
-            if (live != null && (live.host != base.host || live.port != base.port || live.name != base.name)) {
-                val updated = base.copy(host = live.host, port = live.port, name = live.name)
-                savedDevices[deviceId] = updated
-                persistSavedDevicesLocked()
-                updated
+            val useLive = live != null &&
+                (live.identityFingerprint.isBlank() || ConnectCrypto.constantTimeEquals(live.identityFingerprint, base.identityFingerprint))
+            if (useLive) {
+                base.copy(host = live!!.host, port = live.port, name = live.name.ifBlank { base.name })
             } else {
                 base
             }
+        }
+        if (candidate.requiresRepair) {
+            _state.update {
+                it.copy(error = ConnectFailureReason.PROTOCOL_INCOMPATIBLE.userMessage(candidate.name))
+            }
+            return
         }
         val target = playback
         if (target == null) {
@@ -329,23 +493,29 @@ object DesktopConnectController {
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
 
-        _state.update { it.copy(connectingDeviceId = saved.deviceId, error = null) }
+        _state.update { it.copy(connectingDeviceId = candidate.deviceId, error = null) }
         publishDevices()
-        target.connectTo(saved)
+        target.connectTo(candidate)
     }
 
     /**
      * Requests 1-tap pairing with a discovered PC (shows an Allow/Decline popup on PC).
      */
-    fun pairWithPrompt(host: String, port: Int) {
+    fun pairWithPrompt(host: String, port: Int, expectedFingerprint: String? = null) {
         val cleanHost = host.trim()
-        if (cleanHost.isEmpty() || port !in 1..65535) {
+        if (!ConnectPairLink.isValidHost(cleanHost) || port !in 1..65535) {
             _state.update { it.copy(error = "Invalid PC host or port.") }
             return
         }
         _state.update { it.copy(pairing = true, error = null) }
         scope.launch {
-            val result = performPair(cleanHost, port, pin = "", mode = ConnectProtocol.PAIR_MODE_PROMPT)
+            val result = performPair(
+                host = cleanHost,
+                port = port,
+                pin = "",
+                mode = ConnectProtocol.PAIR_MODE_PROMPT,
+                expectedFingerprint = expectedFingerprint,
+            )
             result.onSuccess { saved ->
                 synchronized(lock) {
                     savedDevices[saved.deviceId] = saved
@@ -357,33 +527,39 @@ object DesktopConnectController {
                     connect(saved.deviceId)
                 }
             }.onFailure { err ->
-                _state.update { it.copy(pairing = false, error = err.message ?: "Pairing failed") }
+                _state.update { it.copy(pairing = false, error = formatPairError(err)) }
             }
         }
     }
 
     /**
-     * Pairs with a PC at [host]:[port] using its 6-digit [pin], saves its bearer token, and
-     * immediately connects.
+     * Pairs with a PC at [host]:[port] using its 6-digit [pin], saves its secret & pinned identity,
+     * and immediately connects.
      */
-    fun pairAndConnect(host: String, port: Int, pin: String) {
+    fun pairAndConnect(host: String, port: Int, pin: String, expectedFingerprint: String? = null) {
         val cleanHost = host.trim()
         val cleanPin = pin.filter(Char::isDigit)
-        if (cleanHost.isEmpty()) {
-            _state.update { it.copy(error = "Enter the PC IP address or pairing link.") }
+        if (!ConnectPairLink.isValidHost(cleanHost)) {
+            _state.update { it.copy(error = "Enter a valid PC IP address or pairing link.") }
             return
         }
         if (port !in 1..65535) {
             _state.update { it.copy(error = "Invalid port number.") }
             return
         }
-        if (cleanPin.length < 4) {
-            _state.update { it.copy(error = "Enter the 6-digit PIN shown on BitChord PC.") }
+        if (cleanPin.length < ConnectProtocol.MIN_PIN_LENGTH) {
+            _state.update { it.copy(error = "Enter the ${ConnectProtocol.MIN_PIN_LENGTH}-digit PIN shown on BitChord PC.") }
             return
         }
         _state.update { it.copy(pairing = true, error = null) }
         scope.launch {
-            val result = performPair(cleanHost, port, cleanPin, mode = ConnectProtocol.PAIR_MODE_PIN)
+            val result = performPair(
+                host = cleanHost,
+                port = port,
+                pin = cleanPin,
+                mode = ConnectProtocol.PAIR_MODE_PIN,
+                expectedFingerprint = expectedFingerprint,
+            )
             result.onSuccess { saved ->
                 synchronized(lock) {
                     savedDevices[saved.deviceId] = saved
@@ -395,7 +571,7 @@ object DesktopConnectController {
                     connect(saved.deviceId)
                 }
             }.onFailure { err ->
-                _state.update { it.copy(pairing = false, error = err.message ?: "Pairing failed") }
+                _state.update { it.copy(pairing = false, error = formatPairError(err)) }
             }
         }
     }
@@ -415,10 +591,12 @@ object DesktopConnectController {
             portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: parsed.port
         }
         val pin = pinText.filter(Char::isDigit).ifBlank { parsed.pin.orEmpty() }
-        pairAndConnect(parsed.host, port, pin)
+        pairAndConnect(parsed.host, port, pin, expectedFingerprint = parsed.fingerprint)
     }
 
     fun disconnect(resumeHere: Boolean) {
+        rememberLastOutput(null)
+        playback?.endRestore(connected = false)
         if (resumeHere && playback?.active == true) {
             playback?.disconnect(true)
             return
@@ -436,6 +614,7 @@ object DesktopConnectController {
     }
 
     fun forgetDevice(deviceId: String) {
+        if (lastOutputDeviceId == deviceId) rememberLastOutput(null)
         if (_state.value.connectedDeviceId == deviceId || _state.value.connectingDeviceId == deviceId) {
             playback?.disconnect(resumeHere = false)
         }
@@ -453,26 +632,100 @@ object DesktopConnectController {
         publishDevices()
     }
 
-    // Derive a distinct bearer for the return connection from the original pairing secret.
-    private fun reverseToken(token: String): String =
-        java.security.MessageDigest.getInstance("SHA-256")
-            .digest(("BitChord reverse route v1/" + token).toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-
-    internal fun reverseClient(token: String): AndroidPairedPeer? = synchronized(lock) {
-        savedDevices.values.firstOrNull { it.pairedClientId == null &&
-            java.security.MessageDigest.isEqual(reverseToken(it.token).toByteArray(), token.toByteArray())
-        }?.let { AndroidPairedPeer(it.deviceId, it.name, "pc", token) }
+    internal fun authenticateReverseV2(
+        clientId: String,
+        clientFingerprint: String,
+        transcriptHash: ByteArray,
+        tokenProof: String,
+    ): AndroidPairedPeer? = synchronized(lock) {
+        if (clientId.isBlank() || clientFingerprint.isBlank() || tokenProof.isBlank()) return@synchronized null
+        val localClientId = getOrCreateClientId()
+        savedDevices.values.firstOrNull { saved ->
+            saved.pairedClientId == null &&
+                !saved.requiresRepair &&
+                ConnectCrypto.constantTimeEquals(saved.identityFingerprint, clientFingerprint) &&
+                ConnectCrypto.verifyTokenProof(
+                    ConnectCrypto.deriveReverseToken(saved.token, saved.deviceId, localClientId),
+                    transcriptHash,
+                    ConnectSecureChannel.LABEL_TOKEN_PROOF,
+                    tokenProof,
+                )
+        }?.let {
+            AndroidPairedPeer(
+                clientId = it.deviceId,
+                clientName = it.name,
+                platform = "pc",
+                token = it.token,
+                identityFingerprint = it.identityFingerprint,
+                protocolVersion = ConnectProtocol.VERSION,
+            )
+        }
     }
 
-    internal fun rememberReturnRoute(clientId: String, id: String, name: String, host: String, port: Int, token: String) {
-        if (id.isBlank() || id.length > 128 || port !in 1..65535) return
+    internal fun returnDevice(
+        clientId: String,
+        advertised: String?,
+        reverse: Boolean,
+        peerFingerprint: String? = null,
+    ): String? =
         synchronized(lock) {
-            val existing = savedDevices[id]
-            if (existing != null && existing.pairedClientId != clientId) return
-            val route = SavedDesktopDevice(id, name, host, port, reverseToken(token), pairedClientId = clientId)
-            if (existing?.copy(lastConnectedMs = 0L) == route) return
-            savedDevices[id] = route
+            savedDevices.values.firstOrNull {
+                if (reverse) {
+                    it.deviceId == clientId
+                } else if (advertised != null) {
+                    it.deviceId == advertised && (it.pairedClientId == clientId || it.pairedClientId == null)
+                } else {
+                    it.pairedClientId == clientId ||
+                        (!peerFingerprint.isNullOrBlank() &&
+                            it.identityFingerprint.isNotBlank() &&
+                            ConnectCrypto.constantTimeEquals(it.identityFingerprint, peerFingerprint))
+                }
+            }?.deviceId
+        }
+
+    internal fun rememberReturnRoute(
+        clientId: String,
+        receiverId: String,
+        name: String,
+        host: String,
+        port: Int,
+        pairedToken: String,
+        peerFingerprint: String,
+        hostDeviceId: String,
+    ) {
+        if (receiverId.isBlank() || receiverId.length > 128 || port !in 1..65535 || peerFingerprint.isBlank()) return
+        val derivedReverse = ConnectCrypto.deriveReverseToken(pairedToken, hostDeviceId, clientId)
+        synchronized(lock) {
+            val existing = savedDevices[receiverId]
+            val route = if (existing != null && existing.pairedClientId == null) {
+                if (existing.identityFingerprint.isNotBlank() &&
+                    !ConnectCrypto.constantTimeEquals(existing.identityFingerprint, peerFingerprint)
+                ) {
+                    return
+                }
+                existing.copy(
+                    name = name.ifBlank { existing.name },
+                    host = host,
+                    port = port,
+                    identityFingerprint = peerFingerprint,
+                    protocolVersion = ConnectProtocol.VERSION,
+                )
+            } else if (existing != null && existing.pairedClientId != clientId) {
+                return
+            } else {
+                SavedDesktopDevice(
+                    deviceId = receiverId,
+                    name = name,
+                    host = host,
+                    port = port,
+                    token = derivedReverse,
+                    pairedClientId = clientId,
+                    identityFingerprint = peerFingerprint,
+                    protocolVersion = ConnectProtocol.VERSION,
+                )
+            }
+            if (existing?.copy(lastConnectedMs = 0L) == route.copy(lastConnectedMs = 0L)) return
+            savedDevices[receiverId] = route
             persistSavedDevicesLocked()
         }
         publishDevices()
@@ -489,8 +742,10 @@ object DesktopConnectController {
     }
 
     internal fun onConnected(device: SavedDesktopDevice, liveName: String?) {
+        rememberLastOutput(device.deviceId)
         val resolvedName = liveName?.takeIf { it.isNotBlank() } ?: device.name
         synchronized(lock) {
+            // Handshake verified pinned identity: safe to persist verified host/port/name.
             savedDevices[device.deviceId] = device.copy(
                 name = resolvedName,
                 lastConnectedMs = System.currentTimeMillis(),
@@ -510,6 +765,7 @@ object DesktopConnectController {
 
     internal fun onDisconnected(errorMessage: String? = null, unauthorizedDeviceId: String? = null) {
         if (unauthorizedDeviceId != null) {
+            if (lastOutputDeviceId == unauthorizedDeviceId) rememberLastOutput(null)
             synchronized(lock) {
                 savedDevices.remove(unauthorizedDeviceId)
                 persistSavedDevicesLocked()
@@ -530,43 +786,66 @@ object DesktopConnectController {
         _volume.value = level.coerceIn(0f, 1f)
     }
 
+    private fun formatPairError(err: Throwable): String = when (err) {
+        is ProtocolIncompatibleException -> ConnectFailureReason.PROTOCOL_INCOMPATIBLE.userMessage("PC")
+        is HostIdentityMismatchException -> ConnectFailureReason.IDENTITY_MISMATCH.userMessage("PC")
+        else -> err.message ?: "Pairing failed"
+    }
+
     private suspend fun performPair(
         host: String,
         port: Int,
         pin: String,
         mode: String = ConnectProtocol.PAIR_MODE_PIN,
+        expectedFingerprint: String? = null,
     ): Result<SavedDesktopDevice> = runCatching {
         val clientId = getOrCreateClientId()
         val clientName = deviceDisplayName()
-        val requestBody = ConnectPairRequest(
-            pin = pin,
-            clientId = clientId,
-            clientName = clientName,
-            platform = "android",
-            mode = mode,
-            clientPort = AndroidConnectHost.currentPort(),
-        )
-        val response = httpClient.post("http://$host:$port/connect/pair") {
-            contentType(ContentType.Application.Json)
-            setBody(json.encodeToString(requestBody))
-        }
-        val text = response.bodyAsText()
-        if (!response.status.isSuccess()) {
-            val apiErr = runCatching { json.decodeFromString<ConnectApiError>(text) }.getOrNull()
-            throw IllegalStateException(
-                apiErr?.message?.takeIf { it.isNotBlank() }
-                    ?: "Pairing rejected (HTTP ${response.status.value})",
+        val clientIdentity = localIdentity()
+        val hostState = AndroidConnectHost.state.value
+        var pairedDevice: SavedDesktopDevice? = null
+        httpClient.webSocket(urlString = "ws://$host:$port${ConnectProtocol.WS_V2_PATH}") {
+            val hs = ConnectSecureChannel.performClientHandshake(
+                session = this,
+                clientId = clientId,
+                clientIdentity = clientIdentity,
+                expectedHostFingerprint = expectedFingerprint,
+                authTimeoutMs = if (mode == ConnectProtocol.PAIR_MODE_PROMPT) 65_000L else 15_000L,
+            ) { transcriptHash ->
+                ConnectV2AuthRequest(
+                    kind = ConnectProtocol.AUTH_KIND_PAIR,
+                    clientSignature = ConnectCrypto.signTranscript(
+                        clientIdentity.privateKey,
+                        transcriptHash,
+                        ConnectSecureChannel.LABEL_CLIENT_AUTH,
+                    ),
+                    mode = mode,
+                    pin = pin,
+                    clientName = clientName,
+                    platform = "android",
+                    receiverId = hostState.deviceId.takeIf { hostState.running && it.isNotBlank() },
+                    receiverPort = hostState.port.takeIf { hostState.running && it in 1..65535 },
+                )
+            }
+            if (!hs.authResponse.ok || hs.authResponse.token.isNullOrBlank()) {
+                val msg = hs.authResponse.message?.takeIf { it.isNotBlank() }
+                    ?: hs.authResponse.error
+                    ?: "Pairing rejected"
+                throw IllegalStateException(msg)
+            }
+            pairedDevice = SavedDesktopDevice(
+                deviceId = hs.authResponse.deviceId ?: hs.hostHello.deviceId,
+                name = hs.authResponse.deviceName?.ifBlank { null } ?: hs.hostHello.deviceName.ifBlank { host },
+                host = host,
+                port = port,
+                token = hs.authResponse.token!!,
+                lastConnectedMs = System.currentTimeMillis(),
+                identityFingerprint = hs.hostFingerprint,
+                protocolVersion = ConnectProtocol.VERSION,
             )
+            hs.session.close(CloseReason(CloseReason.Codes.NORMAL, "paired"))
         }
-        val paired = json.decodeFromString<ConnectPairResponse>(text)
-        SavedDesktopDevice(
-            deviceId = paired.deviceId,
-            name = paired.deviceName.ifBlank { host },
-            host = host,
-            port = port,
-            token = paired.token,
-            lastConnectedMs = System.currentTimeMillis(),
-        )
+        pairedDevice ?: throw IllegalStateException("Pairing did not complete")
     }
 
     private suspend fun onServiceResolved(info: NsdServiceInfo) {
@@ -583,9 +862,11 @@ object DesktopConnectController {
         if (platform.isNotEmpty() && !platform.equals("pc", ignoreCase = true)) return
         var id = attrs["id"]?.decodeToString()?.trim().orEmpty()
         var name = attrs["name"]?.decodeToString()?.trim().orEmpty()
+        var fp = ConnectPairLink.normalizeFingerprint(attrs["fp"]?.decodeToString()).orEmpty()
+        var version = attrs["v"]?.decodeToString()?.toIntOrNull() ?: ConnectProtocol.VERSION
 
         // Fallback to HTTP /connect/info if TXT records were stripped by the router.
-        if (id.isEmpty() || name.isEmpty()) {
+        if (id.isEmpty() || name.isEmpty() || fp.isEmpty()) {
             val hostInfo = runCatching {
                 val res = httpClient.get("http://$host:$port/connect/info")
                 if (res.status.isSuccess()) json.decodeFromString<ConnectHostInfo>(res.bodyAsText()) else null
@@ -594,12 +875,22 @@ object DesktopConnectController {
                 if (!hostInfo.platform.equals("pc", ignoreCase = true)) return
                 id = hostInfo.deviceId
                 name = hostInfo.deviceName
+                fp = ConnectPairLink.normalizeFingerprint(hostInfo.identityFingerprint).orEmpty()
+                version = hostInfo.protocolVersion
             }
         }
         if (id.isEmpty()) id = "$host:$port"
         if (name.isEmpty()) name = info.serviceName
 
-        registerDiscoveredPeer(id = id, name = name, host = host, port = port, serviceName = info.serviceName)
+        registerDiscoveredPeer(
+            id = id,
+            name = name,
+            host = host,
+            port = port,
+            serviceName = info.serviceName,
+            identityFingerprint = fp,
+            protocolVersion = version,
+        )
     }
 
     private fun registerDiscoveredPeer(
@@ -608,7 +899,11 @@ object DesktopConnectController {
         host: String,
         port: Int,
         serviceName: String,
+        identityFingerprint: String = "",
+        protocolVersion: Int = ConnectProtocol.VERSION,
     ) {
+        // Do NOT overwrite savedDevices[id] host/port from unauthenticated discovery;
+        // candidate endpoints are verified cryptographically during the v2 handshake.
         synchronized(lock) {
             discoveredDevices[id] = DiscoveredDesktop(
                 id = id,
@@ -616,14 +911,9 @@ object DesktopConnectController {
                 host = host,
                 port = port,
                 serviceName = serviceName,
+                identityFingerprint = identityFingerprint,
+                protocolVersion = protocolVersion,
             )
-            // Keep saved host/port fresh when the PC gets a new DHCP IP on the same Wi-Fi.
-            savedDevices[id]?.let { existing ->
-                if (existing.host != host || existing.port != port || existing.name != name) {
-                    savedDevices[id] = existing.copy(host = host, port = port, name = name)
-                    persistSavedDevicesLocked()
-                }
-            }
         }
         publishDevices()
     }
@@ -634,25 +924,85 @@ object DesktopConnectController {
         val snapshot = synchronized(lock) { savedDevices.values.toList() }
         if (snapshot.isEmpty() || !probing.compareAndSet(false, true)) return
         scope.launch {
+            val clientId = getOrCreateClientId()
+            val clientIdentity = localIdentity()
             for (saved in snapshot) {
+                if (saved.requiresRepair) continue
                 runCatching {
-                    val res = kotlinx.coroutines.withTimeout(3500L) { httpClient.get("http://${saved.host}:${saved.port}/connect/info") }
-                    if (res.status.isSuccess()) {
-                        val info = json.decodeFromString<ConnectHostInfo>(res.bodyAsText())
-                        if (info.deviceId != saved.deviceId) return@runCatching
-                        if (info.platform.equals("pc", ignoreCase = true)) {
-                            registerDiscoveredPeer(
-                                id = info.deviceId,
-                                name = info.deviceName.ifBlank { saved.name },
-                                host = saved.host,
-                                port = saved.port,
-                                serviceName = "saved-${info.deviceId}",
-                            )
-                            if (info.isPlaying) withContext(Dispatchers.Main) {
-                                if (playback?.canAutoAttach() == true && !_state.value.connected &&
-                                    !_state.value.connecting && !CastController.state.value.casting && !WearBridge.watchOutput.value.active
-                                ) connect(saved.deviceId)
+                    // 1. Lightweight reachability + pinned identity check via /connect/info
+                    val infoRes = kotlinx.coroutines.withTimeout(2_500L) {
+                        httpClient.get("http://${saved.host}:${saved.port}/connect/info")
+                    }
+                    if (!infoRes.status.isSuccess()) return@runCatching
+                    val info = json.decodeFromString<ConnectHostInfo>(infoRes.bodyAsText())
+                    if (info.deviceId != saved.deviceId) return@runCatching
+                    if (!info.platform.equals("pc", ignoreCase = true)) return@runCatching
+                    if (info.protocolVersion < ConnectProtocol.MIN_SUPPORTED_VERSION) return@runCatching
+                    val infoFp = ConnectPairLink.normalizeFingerprint(info.identityFingerprint).orEmpty()
+                    if (infoFp.isNotBlank() && !ConnectCrypto.constantTimeEquals(infoFp, saved.identityFingerprint)) {
+                        return@runCatching
+                    }
+                    registerDiscoveredPeer(
+                        id = saved.deviceId,
+                        name = info.deviceName.ifBlank { saved.name },
+                        host = saved.host,
+                        port = saved.port,
+                        serviceName = "saved-${saved.deviceId}",
+                        identityFingerprint = saved.identityFingerprint,
+                        protocolVersion = info.protocolVersion,
+                    )
+
+                    // 2. Only open an authenticated v2 probe session when phone is idle and eligible to auto-attach
+                    val eligibleForAutoAttach = withContext(Dispatchers.Main) {
+                        playback?.canAutoAttach() == true && !_state.value.connected &&
+                            !_state.value.connecting && !CastController.state.value.casting &&
+                            !WearBridge.watchOutput.value.active &&
+                            AndroidConnectHost.state.value.connectedClientsCount == 0
+                    }
+                    if (!eligibleForAutoAttach) return@runCatching
+
+                    var isPlaying = false
+                    kotlinx.coroutines.withTimeout(3_500L) {
+                        httpClient.webSocket(urlString = "ws://${saved.host}:${saved.port}${ConnectProtocol.WS_V2_PATH}") {
+                            val hs = ConnectSecureChannel.performClientHandshake(
+                                session = this,
+                                clientId = clientId,
+                                clientIdentity = clientIdentity,
+                                expectedHostFingerprint = saved.identityFingerprint,
+                                expectedHostDeviceId = saved.deviceId,
+                                helloTimeoutMs = 2_500L,
+                                authTimeoutMs = 2_500L,
+                            ) { transcriptHash ->
+                                ConnectV2AuthRequest(
+                                    kind = ConnectProtocol.AUTH_KIND_PROBE,
+                                    clientSignature = ConnectCrypto.signTranscript(
+                                        clientIdentity.privateKey,
+                                        transcriptHash,
+                                        ConnectSecureChannel.LABEL_CLIENT_AUTH,
+                                    ),
+                                    tokenProof = ConnectCrypto.computeTokenProof(
+                                        saved.token,
+                                        transcriptHash,
+                                        ConnectSecureChannel.LABEL_TOKEN_PROOF,
+                                    ),
+                                    isReverse = saved.pairedClientId != null,
+                                )
                             }
+                            if (hs.authResponse.ok) {
+                                isPlaying = hs.authResponse.isPlaying
+                            }
+                            hs.session.close(CloseReason(CloseReason.Codes.NORMAL, "probed"))
+                        }
+                    }
+                    if (isPlaying) withContext(Dispatchers.Main) {
+                        val target = playback
+                        if (target?.canAutoAttach() == true && !_state.value.connected &&
+                            !_state.value.connecting && !CastController.state.value.casting &&
+                            !WearBridge.watchOutput.value.active &&
+                            AndroidConnectHost.state.value.connectedClientsCount == 0
+                        ) {
+                            target.beginRestore(RESTORE_TIMEOUT_MS)
+                            connect(saved.deviceId)
                         }
                     }
                 }
@@ -740,6 +1090,7 @@ object DesktopConnectController {
             val byId = LinkedHashMap<String, Device>()
             for (d in discoveredDevices.values) {
                 val saved = savedDevices[d.id]
+                val fp = saved?.identityFingerprint?.takeIf { it.isNotBlank() } ?: d.identityFingerprint
                 byId[d.id] = Device(
                     id = d.id,
                     name = d.name,
@@ -749,6 +1100,8 @@ object DesktopConnectController {
                     online = true,
                     connecting = currentState.connectingDeviceId == d.id,
                     connected = currentState.connectedDeviceId == d.id,
+                    requiresRepair = saved?.requiresRepair == true,
+                    shortFingerprint = if (fp.isNotBlank()) ConnectCrypto.formatShortFingerprint(fp) else "",
                 )
             }
             for (s in savedDevices.values) {
@@ -762,6 +1115,10 @@ object DesktopConnectController {
                         online = currentState.connectedDeviceId == s.deviceId,
                         connecting = currentState.connectingDeviceId == s.deviceId,
                         connected = currentState.connectedDeviceId == s.deviceId,
+                        requiresRepair = s.requiresRepair,
+                        shortFingerprint = if (s.identityFingerprint.isNotBlank()) {
+                            ConnectCrypto.formatShortFingerprint(s.identityFingerprint)
+                        } else "",
                     )
                 }
             }
@@ -795,9 +1152,8 @@ object DesktopConnectController {
         }.take(60)
     }
 
-    private fun loadSavedDevicesLocked() {
-        val raw = prefs?.getString(KEY_SAVED_DEVICES, null)?.trim().orEmpty()
-        if (raw.isEmpty()) return
+    private fun loadSavedDevicesLocked(raw: String) {
+        if (raw.isBlank()) return
         val list = runCatching { json.decodeFromString<List<SavedDesktopDevice>>(raw) }.getOrDefault(emptyList())
         savedDevices.clear()
         list.forEach { savedDevices[it.deviceId] = it }

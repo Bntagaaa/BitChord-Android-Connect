@@ -22,12 +22,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.data.connect.ConnectProtocol
+import com.music.bitchord.playback.connect.AndroidConnectHost
 import com.music.bitchord.playback.connect.DesktopConnectController
 import com.music.bitchord.ui.components.PillTextField
 
@@ -85,14 +88,15 @@ fun DesktopConnectScreen(
     LaunchedEffect(Unit) { DesktopConnectController.ensureStarted(context) }
 
     val state by DesktopConnectController.state.collectAsStateWithLifecycle()
+    val hostState by AndroidConnectHost.state.collectAsStateWithLifecycle()
     var pairingDeviceId by remember { mutableStateOf<String?>(null) }
     var pinDraft by rememberSaveable { mutableStateOf("") }
     var manualHost by rememberSaveable { mutableStateOf("") }
     var manualPort by rememberSaveable { mutableStateOf(ConnectProtocol.DEFAULT_PORT.toString()) }
     var manualPin by rememberSaveable { mutableStateOf("") }
 
-    DisposableEffect(Unit) {
-        val stop = DesktopConnectController.discover()
+    DisposableEffect(state.initialized) {
+        val stop = if (state.initialized) DesktopConnectController.discover() else ({})
         onDispose(stop)
     }
 
@@ -183,6 +187,7 @@ fun DesktopConnectScreen(
                     val subtitle = when {
                         device.connecting -> "Connecting…"
                         device.connected -> "Connected · ${device.host}"
+                        device.paired && device.requiresRepair -> "Update & pair again required (v1)"
                         device.paired && device.online -> "${device.host} · Paired"
                         device.paired -> "${device.host}:${device.port} · Saved"
                         else -> "${device.host} · Tap to pair with PIN"
@@ -196,7 +201,7 @@ fun DesktopConnectScreen(
                         } else {
                             {
                                 DesktopConnectController.clearError()
-                                if (device.paired) {
+                                if (device.paired && !device.requiresRepair) {
                                     DesktopConnectController.connect(device.id)
                                 } else {
                                     pairingDeviceId = if (pairingDeviceId == device.id) null else device.id
@@ -217,9 +222,14 @@ fun DesktopConnectScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                                 device.paired -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                    ConnectActionPill("Connect") {
+                                    ConnectActionPill(if (device.requiresRepair) "Pair" else "Connect") {
                                         DesktopConnectController.clearError()
-                                        DesktopConnectController.connect(device.id)
+                                        if (device.requiresRepair) {
+                                            pairingDeviceId = device.id
+                                            pinDraft = ""
+                                        } else {
+                                            DesktopConnectController.connect(device.id)
+                                        }
                                     }
                                     Spacer(Modifier.width(4.dp))
                                     IconButton(
@@ -258,7 +268,7 @@ fun DesktopConnectScreen(
                             )
                             PillTextField(
                                 value = pinDraft,
-                                onValueChange = { pinDraft = it.filter(Char::isDigit).take(6) },
+                                onValueChange = { pinDraft = it.filter(Char::isDigit).take(ConnectProtocol.MAX_PIN_LENGTH) },
                                 placeholder = "6-digit PIN",
                                 enabled = !state.pairing,
                                 container = MaterialTheme.colorScheme.surface,
@@ -266,7 +276,7 @@ fun DesktopConnectScreen(
                             )
                             PrimaryButton(
                                 text = if (state.pairing) "Pairing…" else "Pair & Connect",
-                                enabled = !state.pairing && pinDraft.length >= 4,
+                                enabled = !state.pairing && pinDraft.length >= ConnectProtocol.MIN_PIN_LENGTH,
                                 onClick = {
                                     DesktopConnectController.pairAndConnect(device.host, device.port, pinDraft)
                                 },
@@ -310,7 +320,7 @@ fun DesktopConnectScreen(
                     Box(Modifier.weight(0.58f)) {
                         PillTextField(
                             value = manualPin,
-                            onValueChange = { manualPin = it.filter(Char::isDigit).take(6) },
+                            onValueChange = { manualPin = it.filter(Char::isDigit).take(ConnectProtocol.MAX_PIN_LENGTH) },
                             placeholder = "6-digit PIN",
                             enabled = !state.pairing,
                             container = MaterialTheme.colorScheme.surfaceVariant,
@@ -326,6 +336,81 @@ fun DesktopConnectScreen(
                         DesktopConnectController.pairFromManualInput(manualHost, manualPort, manualPin)
                     },
                 )
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        SettingsGroup(
+            header = "This phone as receiver",
+            footer = if (hostState.shortFingerprint.isNotBlank()) {
+                "Encrypted Cross Control v${ConnectProtocol.VERSION} · Device key: ${hostState.shortFingerprint}"
+            } else {
+                "Allow BitChord Desktop on your local network to pair and play audio on this phone."
+            },
+        ) {
+            SettingsRow(
+                icon = Icons.Rounded.PhoneAndroid,
+                title = "Allow PC to control this phone",
+                subtitle = when {
+                    !hostState.enabled -> "Listener disabled"
+                    hostState.running -> "Listening on port ${hostState.port}"
+                    else -> "Starting listener…"
+                },
+                trailing = {
+                    Switch(
+                        checked = hostState.enabled,
+                        onCheckedChange = { AndroidConnectHost.setEnabled(it) },
+                    )
+                },
+            )
+            if (hostState.enabled) {
+                RowDivider()
+                SettingsRow(
+                    icon = Icons.Rounded.Key,
+                    title = "Pairing PIN: ${if (hostState.pin.length == 6) hostState.pin.chunked(3).joinToString(" ") else hostState.pin}",
+                    subtitle = if (hostState.autoRotatePin) "Rotates automatically after each pairing" else "Static PIN until rotated",
+                    trailing = {
+                        IconButton(onClick = { AndroidConnectHost.rotatePin() }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Rotate PIN",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    },
+                )
+                RowDivider()
+                SettingsRow(
+                    icon = Icons.Rounded.Refresh,
+                    title = "Auto-rotate PIN after pairing",
+                    subtitle = "Generate a fresh 6-digit PIN after each paired PC",
+                    trailing = {
+                        Switch(
+                            checked = hostState.autoRotatePin,
+                            onCheckedChange = { AndroidConnectHost.setAutoRotatePin(it) },
+                        )
+                    },
+                )
+                if (hostState.pairedClients.isNotEmpty()) {
+                    hostState.pairedClients.forEach { client ->
+                        RowDivider()
+                        SettingsRow(
+                            icon = Icons.Rounded.Computer,
+                            title = client.clientName,
+                            subtitle = if (client.requiresRepair) {
+                                "Update & pair again required (v1)"
+                            } else {
+                                "Paired PC · ${client.platform}"
+                            },
+                            trailing = {
+                                TextButton(onClick = { AndroidConnectHost.revokeClient(client.clientId) }) {
+                                    Text("Unpair", color = MaterialTheme.colorScheme.error)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
         Spacer(Modifier.height(24.dp))

@@ -33,7 +33,8 @@ fun AndroidConnectPairApprovalDialog() {
         onDismissRequest = { AndroidConnectHost.respondToPairRequest(req.requestId, allow = false) },
         title = { Text("Connect request") },
         text = {
-            Text("${req.clientName} (${req.remoteAddress}) wants to connect to BitChord on this phone.")
+            val fpLine = req.clientFingerprint.takeIf { it.isNotBlank() }?.let { "\nDevice key: $it" }.orEmpty()
+            Text("${req.clientName} (${req.remoteAddress}) wants to connect to BitChord on this phone.$fpLine")
         },
         confirmButton = {
             Button(onClick = { AndroidConnectHost.respondToPairRequest(req.requestId, allow = true) }) {

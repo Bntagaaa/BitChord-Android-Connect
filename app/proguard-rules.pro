@@ -85,6 +85,11 @@
 -dontwarn jdk.dynalink.**
 -dontwarn org.ietf.jgss.**
 
+# Ktor's optional static ZIP file reloader uses a desktop-JVM WatchService
+# modifier unavailable on Android. LAN Connect uses HTTP routes and WebSockets,
+# not static ZIP reloading. Keep R8's other missing-class checks enabled.
+-dontwarn com.sun.nio.file.SensitivityWatchEventModifier
+
 # ---- "BitChord for Wear OS": the ADB client that installs the watch app ----
 # libadb-android drives the pairing and transport through Conscrypt and SPAKE2,
 # both of which reach their native halves by name.

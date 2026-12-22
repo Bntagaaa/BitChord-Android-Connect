@@ -52,6 +52,13 @@ interface RemoteSpeaker {
 
     /** Something started the phone's own (paused) player while this is the speaker. */
     fun onLocalStartedPlaying(player: Player)
+
+    /**
+     * Returns true when a remote speaker is mid-restore after a service restart
+     * and wants to hold a local play request until the reconnect settles so
+     * both devices never play at once.
+     */
+    fun interceptLocalPlay(): Boolean = false
 }
 
 /**
@@ -87,6 +94,7 @@ class Speakers(private val all: List<RemoteSpeaker>) : RemoteSpeaker {
     override fun onLocalQueueChanged() = all.forEach { it.onLocalQueueChanged() }
     override fun onLocalRepeatChanged(repeatMode: Int) = all.forEach { it.onLocalRepeatChanged(repeatMode) }
     override fun onLocalStartedPlaying(player: Player) = all.forEach { it.onLocalStartedPlaying(player) }
+    override fun interceptLocalPlay(): Boolean = all.any { it.interceptLocalPlay() }
 }
 
 /** A receiver that never is one — the TV build's watch speaker. */
