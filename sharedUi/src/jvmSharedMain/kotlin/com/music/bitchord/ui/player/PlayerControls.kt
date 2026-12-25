@@ -72,7 +72,6 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Computer
-
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Person
@@ -1603,17 +1602,11 @@ private fun rememberOutputGlyph(): OutputGlyph {
     val cast by PlayerPlatform.host.castState.collectAsStateWithLifecycle()
     val desktopConnect by PlayerPlatform.host.desktopConnectState.collectAsStateWithLifecycle()
     val watch by PlayerPlatform.host.watchOutput.collectAsStateWithLifecycle()
-    val pcs by PlayerPlatform.host.connectOutputs.collectAsStateWithLifecycle()
-    val pc = pcs.firstOrNull { it.active }
     val active = rememberAudioOutputs().firstOrNull { it.isActive }
     return when {
         desktopConnect.connectedName != null -> OutputGlyph(Icons.Rounded.Computer, PILL_OUTPUT_WIDE_SIZE)
         cast.connectedName != null -> OutputGlyph(Icons.Rounded.CastConnected, PILL_OUTPUT_WIDE_SIZE)
         watch.active -> OutputGlyph(Icons.Rounded.Watch, PILL_OUTPUT_TALL_SIZE)
-        pc != null -> OutputGlyph(
-            if (pc.form == "desktop") Icons.Rounded.Computer else Icons.Rounded.Laptop,
-            PILL_OUTPUT_WIDE_SIZE,
-        )
         else -> when (active?.kind) {
             // No active row is the phone too — the caption under the pill
             // says "This phone" in the same case. AirPlay rather than a phone:
@@ -1763,8 +1756,6 @@ internal fun OutputCaption(
 ) {
     val badge = rememberPartyBadge()
     val outputName = rememberAudioOutputName(accountName)
-    val pcs by PlayerPlatform.host.connectOutputs.collectAsStateWithLifecycle()
-    val pc = pcs.firstOrNull { it.active }
     val outputFormat by PlayerPlatform.host.outputFormat.collectAsStateWithLifecycle()
     // The shine means one thing: the DAC has this track to itself, bit-perfect
     // or at the most the DAC can take. Anything weaker — a hi-res stream on a
@@ -1779,7 +1770,7 @@ internal fun OutputCaption(
         .fillMaxWidth(0.65f)
         .additiveChrome(LocalPlayerChrome.current)
         .clickable { if (badge.inParty) onOpenMembers() else onOpenOutput() }
-    if (!badge.inParty && pc == null && (outputFormat.bitPerfect || outputFormat.dacLimited)) {
+    if (!badge.inParty && (outputFormat.bitPerfect || outputFormat.dacLimited)) {
         ShimmerText(
             text = outputName,
             style = MaterialTheme.typography.labelSmall.copy(
