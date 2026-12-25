@@ -166,6 +166,12 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
             if (connect.connected) false else local
         }.stateIn(scope, SharingStarted.Eagerly, com.music.bitchord.playback.karaoke.KaraokeDevice.unsupported.value)
 
+        override val karaokeVocalsOnly: StateFlow<Boolean> = combine(
+            DesktopConnectController.state,
+            com.music.bitchord.playback.karaoke.KaraokeDevice.vocalsOnly,
+        ) { connect, local ->
+            if (connect.connected) false else local
+        }.stateIn(scope, SharingStarted.Eagerly, com.music.bitchord.playback.karaoke.KaraokeDevice.vocalsOnly.value)
         override fun setKaraokeEnabled(on: Boolean) {
             if (DesktopConnectController.state.value.connected) {
                 if (on) {

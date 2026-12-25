@@ -1,78 +1,96 @@
 package com.music.bitchord.playback.karaoke
 
-import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
-import com.music.bitchord.BuildConfig
 import com.music.bitchord.playback.smart.AutomixModels
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Whether this phone can run Karaoke: the stem separator ([StemSeparator]) works a 7.8 s
- * segment of a song ahead of the playhead in ~0.85 GB, and has to stay ahead of playback.
- * A flagship does that with room to spare; a mid-range phone usually can't keep up, and a
- * phone with little memory would have the app killed under it.
+ * Which Karaoke engine the user selected:
+ * - [Engine.Vocals]: lightweight vocals-only separation using Automix's open-unmix vocal model.
+ * - [Engine.Stems]: full 4-stem separation (vocals, drums, bass, instruments) using SCNet.
  *
- * Two steps. A phone short of memory or cores is turned away at once ([mayRun]), before
- * its user downloads a model it can't use. Any other phone is timed on the first full
- * window it works out ([record]): one that prepares song faster than [MIN_SPEED] times
- * real time passes, a slower one is told Karaoke needs a faster phone and its model is
- * deleted. The verdict is kept until the app is updated, since a new version may run the
- * model faster.
+ * No automatic hardware gating or speed benchmarking is performed; users choose freely
+ * between the two modes from the 2-tab selector in Settings.
  */
 object KaraokeDevice {
     enum class Verdict { Unknown, Capable, TooSlow }
 
-    private val _verdict = MutableStateFlow(Verdict.Unknown)
+    /** What Karaoke runs on: the four stems ([Stems]) or the vocals alone ([Vocals]). */
+    enum class Engine { Stems, Vocals }
+
+    private val _verdict = MutableStateFlow(Verdict.Capable)
     val verdict: StateFlow<Verdict> = _verdict.asStateFlow()
 
-    /** Karaoke is out of reach here: too little memory or too few cores, or timed too slow. */
+    private val _engine = MutableStateFlow(Engine.Vocals)
+    val engine: StateFlow<Engine> = _engine.asStateFlow()
+
+    /** [engine] is [Engine.Vocals], for the player's sliders and Settings' line. */
+    private val _vocalsOnly = MutableStateFlow(true)
+    val vocalsOnly: StateFlow<Boolean> = _vocalsOnly.asStateFlow()
+
+    /** Karaoke can't run here at all: the analysis library the vocal model needs is missing. */
     private val _unsupported = MutableStateFlow(false)
     val unsupported: StateFlow<Boolean> = _unsupported.asStateFlow()
 
-    /** Whether this phone may try Karaoke at all; settles at [install], false until then. */
-    @Volatile var mayRun = false
+    /** Always true: manual mode lets the user run either engine regardless of device specs. */
+    @Volatile var mayRun = true
+        private set
+
+    /** The threads the stem separator runs on. */
+    @Volatile var stemThreads = THREADS
         private set
 
     private var prefs: SharedPreferences? = null
 
     fun install(context: Context) {
-        val manager = context.getSystemService(ActivityManager::class.java)
-        val memory = ActivityManager.MemoryInfo().also { manager?.getMemoryInfo(it) }
-        mayRun = true
         val stored = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).also { prefs = it }
-        if (stored.getInt(KEY_VERDICT, 0) == Verdict.TooSlow.ordinal) {
-            stored.edit().putInt(KEY_VERDICT, Verdict.Capable.ordinal).apply()
-        }
+        val savedEngine = stored.getString(KEY_ENGINE, null)
+            ?.let { name -> Engine.entries.firstOrNull { it.name == name } }
+            ?: Engine.Vocals
+        mayRun = true
         _verdict.value = Verdict.Capable
+        _engine.value = savedEngine
+        _vocalsOnly.value = savedEngine == Engine.Vocals
         _unsupported.value = false
-        Log.i(TAG, "memory ${memory.totalMem / 1_000_000} MB, ${Runtime.getRuntime().availableProcessors()} cores: " +
-            "may run $mayRun, verdict ${_verdict.value}")
+        Log.i(TAG, "installed with manual engine $savedEngine on $stemThreads threads")
+    }
+
+    /** Manually switches between [Engine.Vocals] (Light) and [Engine.Stems] (Full). */
+    fun setEngine(engine: Engine) {
+        if (_engine.value == engine) return
+        _engine.value = engine
+        _vocalsOnly.value = engine == Engine.Vocals
+        _unsupported.value = false
+        prefs?.edit()?.putString(KEY_ENGINE, engine.name)?.apply()
+        AutomixModels.refresh()
+        Log.i(TAG, "engine switched manually to $engine")
     }
 
     /**
-     * Logs the first full window's timing ([audioSeconds] prepared in [millis]) for diagnostics.
-     * Always reports [Verdict.Capable] so mid-range and budget devices are never blocked.
+     * Logs a stem window's timing ([audioSeconds] prepared in [millis] on [threads]) for
+     * diagnostics only. Always returns [Verdict.Capable] and never switches engines.
      */
-    fun record(audioSeconds: Double, millis: Long): Verdict {
+    fun record(audioSeconds: Double, millis: Long, threads: Int): Verdict {
         val speed = audioSeconds * 1000.0 / millis.coerceAtLeast(1)
-        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms (${"%.2f".format(speed)}x): Capable")
-        _verdict.value = Verdict.Capable
-        _unsupported.value = false
-        prefs?.edit()
-            ?.putInt(KEY_VERDICT, Verdict.Capable.ordinal)
-            ?.putInt(KEY_VERSION, BuildConfig.VERSION_CODE)
-            ?.putString(KEY_MODEL, AutomixModels.STEMS.fileName)
-            ?.apply()
+        Log.i(TAG, "separated ${"%.1f".format(audioSeconds)} s in $millis ms on $threads threads (${"%.2f".format(speed)}x)")
         return Verdict.Capable
+    }
+
+    /** The vocal model couldn't run here either (no analysis library): Karaoke is out of reach. */
+    fun markUnsupported() {
+        if (_unsupported.value) return
+        Log.w(TAG, "the vocal model can't run here: Karaoke unsupported")
+        _unsupported.value = true
     }
 
     private const val TAG = "KaraokeDevice"
     private const val PREFS = "karaoke_device"
-    private const val KEY_VERDICT = "verdict"
-    private const val KEY_VERSION = "version"
-    private const val KEY_MODEL = "model"
+    private const val KEY_ENGINE = "engine"
+
+    const val THREADS = 2
+    const val MORE_THREADS = 4
 }
